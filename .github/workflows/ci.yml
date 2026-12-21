@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    name: Swift Test & Release Build (macOS)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain info
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n build.sh
+          bash -n scripts/package-release.sh
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build release app bundle
+        run: bash build.sh
+
+      - name: Verify clean open-source bundle
+        run: |
+          test -d "dist/Agent Pulse.app"
+          test ! -e "dist/Agent Pulse.app/Contents/Helpers/agy"
+          codesign --verify --strict --verbose=2 "dist/Agent Pulse.app"

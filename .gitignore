@@ -1,0 +1,37 @@
+# Swift / Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+Package.resolved
+
+# Proprietary / local helper binaries (NEVER commit Google's agy binary)
+.tools/
+
+# Release & packaging outputs
+dist/
+dist-mac/
+*.app/
+*.dmg
+*.zip
+*.tar.gz
+*.sha256
+SHA256SUMS.txt
+
+# macOS & editor noise
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

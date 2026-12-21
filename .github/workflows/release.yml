@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+            TAG="v${VERSION#v}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal DMG, ZIP, and SHA256 checksums
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_UNIVERSAL: "1"
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          bash scripts/package-release.sh --universal --version "${APP_VERSION}"
+
+      - name: Safety check (ensure no proprietary binaries bundled)
+        run: |
+          test ! -e "dist/Agent Pulse.app/Contents/Helpers/agy"
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Agent Pulse ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## 安装说明（macOS 14+ Universal：支持 Apple Silicon & Intel）
+
+            1. 下载下方 `.dmg`（推荐）或 `.zip`，将 **`Agent Pulse.app`** 拖入 **`应用程序（Applications）`** 文件夹。
+            2. 因个人开源项目暂未购买 Apple Developer 公证，首次打开若 macOS 提示“已损坏”或“无法验证开发者”，请在「终端」执行一次放行命令即可：
+               ```bash
+               xattr -cr "/Applications/Agent Pulse.app"
+               ```
+            3. 完整上手与 FAQ 请查阅 [内测上手指南 (docs/BETA_GUIDE.md)](docs/BETA_GUIDE.md)。
+          files: |
+            dist/*.dmg
+            dist/*.zip
+            dist/*.sha256
+            dist/SHA256SUMS.txt
