@@ -216,10 +216,14 @@ struct BreathGauge: View {
     var fixedDiameter: CGFloat? = nil
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var shouldBreathe: Bool { !reduced && remaining != nil && !stale }
-    private var ringPalette: [Color] {
+    private var arcNSColors: [NSColor] {
         kind == .fiveHour
-            ? [Color(0x58D4C3), Color(0x5A93EF), Color(0x7B72EC)]
-            : [Color(0x7EA8FC), Color(0x9570EE), Color(0xD390EC)]
+            ? [NSColor(srgbRed: 0x58 / 255.0, green: 0xD4 / 255.0, blue: 0xC3 / 255.0, alpha: 1),
+               NSColor(srgbRed: 0x5A / 255.0, green: 0x93 / 255.0, blue: 0xEF / 255.0, alpha: 1),
+               NSColor(srgbRed: 0x7B / 255.0, green: 0x72 / 255.0, blue: 0xEC / 255.0, alpha: 1)]
+            : [NSColor(srgbRed: 0x7E / 255.0, green: 0xA8 / 255.0, blue: 0xFC / 255.0, alpha: 1),
+               NSColor(srgbRed: 0x95 / 255.0, green: 0x70 / 255.0, blue: 0xEE / 255.0, alpha: 1),
+               NSColor(srgbRed: 0xD3 / 255.0, green: 0x90 / 255.0, blue: 0xEC / 255.0, alpha: 1)]
     }
     private var petalStyle: PetalStyle {
         let opacity = compact ? (dark ? 0.30 : 0.38) : 0.44
@@ -256,15 +260,18 @@ struct BreathGauge: View {
                 .shadow(color: (dark ? Color.black : Color.shadowInk).opacity(compact ? 0.14 : 0.10), radius: compact ? 4 : 9, y: compact ? 2 : 4)
                 .shadow(color: (dark ? Color.black : Color.shadowInk).opacity(0.05), radius: compact ? 1 : 2)
             Circle().stroke(dark ? Color.white.opacity(0.10) : Color(0xEDF0F7), lineWidth: trackWidth).padding(ringInset)
-            Circle()
-                .trim(from: 0, to: clampedProgress)
-                .stroke(
-                    AngularGradient(colors: ringPalette + [ringPalette[0]], center: .center),
-                    style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
-                )
-                .padding(ringInset)
-                .rotationEffect(.degrees(-90))
-                .opacity(showArc ? (stale ? 0.45 : 1) : 0)
+            QuotaArcLayerView(
+                kind: kind,
+                diameter: d,
+                ringInset: ringInset,
+                strokeWidth: strokeWidth,
+                progress: clampedProgress,
+                opacity: showArc ? (stale ? 0.45 : 1) : 0,
+                colors: arcNSColors,
+                animate: !reduced
+            )
+            .frame(width: d, height: d)
+            .allowsHitTesting(false)
             BreathPetalsLayerView(
                 diameter: d,
                 style: petalStyle,
@@ -288,6 +295,270 @@ struct BreathGauge: View {
             }
         }
         .transaction { $0.animation = nil; $0.disablesAnimations = true }
+    }
+}
+
+private struct QuotaArcLayerView: NSViewRepresentable {
+    let kind: WindowKind
+    let diameter: CGFloat
+    let ringInset: CGFloat
+    let strokeWidth: CGFloat
+    let progress: Double
+    let opacity: Double
+    let colors: [NSColor]
+    let animate: Bool
+
+    func makeNSView(context: Context) -> QuotaArcNSView {
+        QuotaArcNSView(
+            kind: kind,
+            diameter: diameter,
+            ringInset: ringInset,
+            strokeWidth: strokeWidth,
+            progress: progress,
+            opacity: opacity,
+            colors: colors,
+            animate: animate
+        )
+    }
+
+    func updateNSView(_ nsView: QuotaArcNSView, context: Context) {
+        nsView.configure(
+            kind: kind,
+            diameter: diameter,
+            ringInset: ringInset,
+            strokeWidth: strokeWidth,
+            progress: progress,
+            opacity: opacity,
+            colors: colors,
+            animate: animate
+        )
+    }
+}
+
+/// Renders the conic-gradient progress arc on CoreAnimation layers and animates
+/// ONLY `strokeEnd` so layout/position transitions can never detach the arc.
+private final class QuotaArcNSView: NSView {
+    private static let suppressActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "path": NSNull(),
+        "strokeEnd": NSNull(),
+        "opacity": NSNull(),
+        "hidden": NSNull(),
+        "colors": NSNull(),
+        "lineWidth": NSNull(),
+        "contents": NSNull()
+    ]
+
+    private let gradientLayer = CAGradientLayer()
+    private let arcLayer = CAShapeLayer()
+    private var kind: WindowKind
+    private var diameter: CGFloat
+    private var ringInset: CGFloat
+    private var strokeWidth: CGFloat
+    private var targetProgress: CGFloat
+    private var currentProgress: CGFloat
+    private var arcOpacity: Float
+    private var colors: [NSColor]
+    private var shouldAnimate: Bool
+    private var hasAnimatedAppearance = false
+
+    init(
+        kind: WindowKind,
+        diameter: CGFloat,
+        ringInset: CGFloat,
+        strokeWidth: CGFloat,
+        progress: Double,
+        opacity: Double,
+        colors: [NSColor],
+        animate: Bool
+    ) {
+        self.kind = kind
+        self.diameter = diameter
+        self.ringInset = ringInset
+        self.strokeWidth = strokeWidth
+        let clamped = CGFloat(max(0, min(1, progress)))
+        self.targetProgress = clamped
+        self.currentProgress = animate ? 0 : clamped
+        self.arcOpacity = Float(opacity)
+        self.colors = colors
+        self.shouldAnimate = animate
+
+        let side = max(diameter, 0)
+        super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.actions = Self.suppressActions
+
+        gradientLayer.type = .conic
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        gradientLayer.actions = Self.suppressActions
+        gradientLayer.opacity = arcOpacity
+
+        arcLayer.fillColor = nil
+        arcLayer.strokeColor = NSColor.white.cgColor
+        arcLayer.lineCap = .round
+        arcLayer.strokeStart = 0
+        arcLayer.strokeEnd = currentProgress
+        arcLayer.actions = Self.suppressActions
+
+        gradientLayer.mask = arcLayer
+        layer?.addSublayer(gradientLayer)
+
+        applyColors()
+        layoutLayers()
+
+        if animate && clamped > 0.001 {
+            // Safety fallback for offscreen/detached snapshots where viewDidMoveToWindow
+            // never sees a non-nil window: never leave the ring stuck invisible at 0.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.hasAnimatedAppearance, self.window == nil else { return }
+                self.currentProgress = self.targetProgress
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.arcLayer.strokeEnd = self.targetProgress
+                CATransaction.commit()
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        layoutLayers()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        layoutLayers()
+        if window != nil && !hasAnimatedAppearance {
+            hasAnimatedAppearance = true
+            animateStroke(from: shouldAnimate ? 0 : targetProgress, to: targetProgress, duration: 0.78)
+        }
+    }
+
+    func configure(
+        kind: WindowKind,
+        diameter: CGFloat,
+        ringInset: CGFloat,
+        strokeWidth: CGFloat,
+        progress: Double,
+        opacity: Double,
+        colors: [NSColor],
+        animate: Bool
+    ) {
+        let geometryChanged = abs(self.diameter - diameter) > 0.5
+            || abs(self.ringInset - ringInset) > 0.25
+            || abs(self.strokeWidth - strokeWidth) > 0.1
+        let kindChanged = self.kind != kind
+        let nextOpacity = Float(opacity)
+        let opacityChanged = abs(self.arcOpacity - nextOpacity) > 0.005
+        let clamped = CGFloat(max(0, min(1, progress)))
+        let progressChanged = abs(self.targetProgress - clamped) > 0.0005
+
+        self.kind = kind
+        self.diameter = diameter
+        self.ringInset = ringInset
+        self.strokeWidth = strokeWidth
+        self.colors = colors
+        self.arcOpacity = nextOpacity
+        self.shouldAnimate = animate
+
+        if kindChanged {
+            applyColors()
+        }
+        if geometryChanged {
+            layoutLayers()
+        }
+        if opacityChanged {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gradientLayer.opacity = nextOpacity
+            CATransaction.commit()
+        }
+        if progressChanged {
+            let liveFrom = arcLayer.presentation()?.strokeEnd ?? currentProgress
+            targetProgress = clamped
+            if hasAnimatedAppearance {
+                animateStroke(from: liveFrom, to: clamped, duration: 0.55)
+            } else if !shouldAnimate {
+                currentProgress = clamped
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                arcLayer.strokeEnd = clamped
+                CATransaction.commit()
+            }
+        }
+    }
+
+    private func applyColors() {
+        let cgColors = (colors + [colors.first].compactMap { $0 }).map(\.cgColor)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.colors = cgColors
+        CATransaction.commit()
+    }
+
+    private func layoutLayers() {
+        let side: CGFloat = (bounds.width >= 4 && bounds.height >= 4)
+            ? min(bounds.width, bounds.height)
+            : max(diameter, 0)
+        let frame = CGRect(
+            x: (bounds.width - side) / 2,
+            y: (bounds.height - side) / 2,
+            width: side,
+            height: side
+        )
+        let localBounds = CGRect(x: 0, y: 0, width: side, height: side)
+        let center = CGPoint(x: side / 2, y: side / 2)
+        let radius = max(0, (side - ringInset * 2) / 2)
+
+        let path = CGMutablePath()
+        if radius > 0.5 {
+            // Start at 12 o'clock (π/2 in non-flipped macOS coords) and sweep clockwise.
+            path.addArc(
+                center: center,
+                radius: radius,
+                startAngle: .pi / 2,
+                endAngle: -.pi * 1.5,
+                clockwise: true
+            )
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.isHidden = side < 4
+        gradientLayer.frame = bounds.width >= 4 && bounds.height >= 4 ? frame : localBounds
+        arcLayer.frame = localBounds
+        arcLayer.lineWidth = strokeWidth
+        arcLayer.path = path
+        CATransaction.commit()
+    }
+
+    private func animateStroke(from: CGFloat, to: CGFloat, duration: CFTimeInterval) {
+        currentProgress = to
+        arcLayer.removeAnimation(forKey: "strokeGrow")
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arcLayer.strokeEnd = to
+        CATransaction.commit()
+
+        guard shouldAnimate, window != nil, abs(to - from) > 0.001 else { return }
+        let anim = CABasicAnimation(keyPath: "strokeEnd")
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = duration
+        anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.90, 0.35, 1.0)
+        arcLayer.add(anim, forKey: "strokeGrow")
     }
 }
 

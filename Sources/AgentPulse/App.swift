@@ -217,13 +217,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             let host = NSHostingView(rootView: previewRoot)
             host.frame = NSRect(origin: .zero, size: canvasSize)
             let previewWin = NSWindow(contentRect: NSRect(origin: .zero, size: canvasSize), styleMask: [.borderless], backing: .buffered, defer: false)
+            previewWin.isReleasedWhenClosed = false
             previewWin.contentView = host
             previewWin.center()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                host.layoutSubtreeIfNeeded()
-                if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                    host.cacheDisplay(in: host.bounds, to: rep)
-                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args.last!))
+                withExtendedLifetime(previewWin) {
+                    host.layoutSubtreeIfNeeded()
+                    if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                        host.cacheDisplay(in: host.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args.last!))
+                    }
                 }
                 NSApp.terminate(nil)
             }
