@@ -39,7 +39,7 @@
 - **多形态常驻视图**：MacBook 顶部灵动刘海、悬浮迷你胶囊（`⌘1`）、独立置顶桌面小组件（`⌘2`）、完整双栏工作台（`⌘3`），以及菜单栏实时状态（左键弹小组件，右键快捷设置）。
 - **毫秒级本地任务感知**：基于 macOS `FSEvents` 实时监听本机 Codex 与 Antigravity 会话日志（30 秒周期兜底），自动区分 **进行中 / 待确认 / 已完成 / 已中断**。
 - **待审批 & 完成即时提醒**：当 Agent 等待你审批命令或完成本轮回复时，顶部灵动岛立刻滑出提示卡并支持系统通知 + 声音提醒；点击卡片或通知可一键跳回对应会话处理，也支持单条 `✓` 或「全部忽略」快速消除提示。
-- **5 小时 / 每周额度预测与预警**：自动同步当前账号的剩余百分比和重置时间，按同一重置周期内的连续消费速度推算剩余可用时长；若预计在重置前耗尽，会给出建议降幅提示。
+- **5 小时 / 每周额度预测与预警**：自动同步当前账号的剩余百分比和重置时间，按同一重置周期内的连续消费速度推算剩余可用时长；若预计在重置前耗尽，会提示预计提前耗尽的时长并建议切换轻量模型。
 - **内置演示模式（`⌘D`）**：首次打开即使本机没有正在运行的任务，也可按 `⌘D` 体验完整任务流转与模拟完成动效，不污染任何真实记录。
 
 ---
@@ -47,30 +47,47 @@
 ## 极速安装（内测 / 普通用户）
 
 > 系统要求：**macOS 14.0 (Sonoma) 及以上**（支持 Apple Silicon 与 Intel Mac）。
-> 首次参加内测的群友推荐直接看 1 分钟图文排障指南：👉 [内测上手与常见问题指南 (docs/BETA_GUIDE.md)](docs/BETA_GUIDE.md)
+> 首次参加内测的群友也可看 1 分钟排障指南：👉 [内测上手与常见问题指南 (docs/BETA_GUIDE.md)](docs/BETA_GUIDE.md)
 
-### 第 1 步：下载并安装
+### 方式一：发给你的 AI Agent 自动安装（推荐，10 秒搞定）
 
-1. 前往 [GitHub Releases](https://github.com/jhon353/AgentPulse/releases) 页面，或直接获取内测群内分发的 `.dmg`（推荐）或 `.zip` 安装包。
-2. 双击打开 `.dmg`，将 **`Agent Pulse.app`** 拖入右侧的 **`Applications（应用程序）`** 文件夹。
+如果你已经在用 Codex / Antigravity / Claude Code，直接复制下面这段话发给它即可全自动下载、安装、放行并启动：
 
-### 第 2 步：解除 macOS 未公证拦截（首次打开必看）
-
-因为 Agent Pulse 目前为个人免费开源项目，暂未购买 Apple Developer 公证证书，首次打开时 macOS Gatekeeper 可能会提示 **“已损坏，无法打开”** 或 **“无法验证开发者”**。
-
-打开系统自带的 **「终端（Terminal）」**，复制下面这一行命令并按回车，即可移除下载隔离标记并永久放行：
-
-```bash
-xattr -cr "/Applications/Agent Pulse.app"
+```text
+请帮我安装开源 macOS 应用 Agent Pulse（仓库：https://github.com/jhon353/AgentPulse）：
+1. 从 GitHub Releases 最新版本下载 macos-universal.zip（如访问受限则 clone 仓库并运行 bash build.sh 从源码编译）；
+2. 解压将 "Agent Pulse.app" 安装到 /Applications/，并执行 xattr -cr "/Applications/Agent Pulse.app" 解除未公证拦截；
+3. 帮我打开应用，顺便检查一下本机 codex 和 agy CLI 是否就绪。
 ```
 
-完成后，在「应用程序」中正常双击打开 **Agent Pulse** 即可。
+### 方式二：手动下载 DMG / ZIP 安装
 
-### 第 3 步：推荐初始配置
+1. 前往 [GitHub Releases](https://github.com/jhon353/AgentPulse/releases) 下载最新版的 `AgentPulse-v*-macos-universal.dmg`（推荐）或 `.zip`。
+2. 双击打开 `.dmg`，将 **`Agent Pulse.app`** 拖入右侧的 **`Applications（应用程序）`** 文件夹。
+3. 打开系统自带的 **「终端（Terminal）」**，执行下面这一行命令解除未公证拦截：
+   ```bash
+   xattr -cr "/Applications/Agent Pulse.app"
+   ```
+4. 在「应用程序」中双击打开 **Agent Pulse** 即可使用。
 
-- 在菜单栏图标上 **右键**，或按 `⌘,` 打开设置：
-  - 按需开启 **开机自动启动** 与 **隐藏 Dock 图标（仅菜单栏与刘海）**；
-  - 开启 **完成与待确认提醒**（首次会在右上角请求 macOS 通知权限）。
+### ⚠️ 安装与使用注意事项（必看）
+
+1. **提示“已损坏，无法打开”或“无法验证开发者”**：安装包本身没有损坏，是因为个人免费开源项目暂未购买 Apple Developer 公证证书，被 macOS Gatekeeper 拦截。把应用拖进「应用程序」后，执行上面的 `xattr -cr "/Applications/Agent Pulse.app"` 即可永久放行。
+2. **务必拖进「应用程序（`/Applications`）」再打开**：请勿直接在挂载的 `.dmg` 镜像或「下载」目录中运行，否则「开机自动启动」无法正常注册。
+3. **Antigravity 额度同步需本机自备 `agy` CLI**：开源安装包按合规要求**不内置** Google 私有二进制 `agy`。安装后 **Codex 额度/任务**与 **Antigravity 任务状态**均开箱即用；如需同步 Antigravity 5 小时/每周百分比额度，请确保本机已安装并登录官方 `agy`（`>= 1.5.22`）且位于 `~/.local/bin/agy` 等标准路径（若装在其他位置，可执行 `mkdir -p ~/.local/bin && ln -sf <你的agy路径> ~/.local/bin/agy`）。
+4. **通知与开机自启权限**：
+   - 在菜单栏图标上 **右键**（或按 `⌘,`）可按需开启「开机自动启动」、「隐藏 Dock 图标」与「完成与待确认提醒」；
+   - 若系统提示需批准登录项，请前往「系统设置 → 通用 → 登录项」允许 **Agent Pulse**。
+5. **一键脱敏自检（排查额度不显示）**：如果装完后某个工具的额度没出来，可在终端运行以下命令查看原因（不会输出任何对话内容或 Token）：
+   ```bash
+   "/Applications/Agent Pulse.app/Contents/MacOS/AgentPulse" --check
+   ```
+6. **升级与卸载**：
+   - **升级**：退出旧版后用新版 `.app` 直接覆盖 `/Applications/Agent Pulse.app` 即可，历史采样数据与偏好设置会自动保留。
+   - **卸载**：退出应用后将 `/Applications/Agent Pulse.app` 移到废纸篓即可；如需同时清除本地采样缓存与偏好，再执行：
+     ```bash
+     rm -rf "$HOME/Library/Application Support/AgentPulse" && defaults delete local.agentpulse.monitor 2>/dev/null || true
+     ```
 
 ---
 
