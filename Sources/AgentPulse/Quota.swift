@@ -127,8 +127,12 @@ struct Quota: View {
         if let (kind, data) = pairs.filter({ $0.1.atRisk && !$0.1.historical })
             .max(by: { ($0.1.reduction ?? 100) < ($1.1.reduction ?? 100) }) {
             let label = kind == .weekly ? "周额度" : "5 小时额度"
-            if let reduction = data.reduction {
-                return ("bolt.fill", .apricot, "\(label)可能提前用完。建议将用量降低约 \(reduction)%，或切换模型。")
+            if let eta = data.untilEmpty, eta > 0 {
+                let early = max(0, data.untilReset - eta)
+                if early >= 60 {
+                    return ("bolt.fill", .apricot, "\(label)当前消耗偏快，预计比重置早 \(ClockText.duration(early)) 用完，可换轻量模型或放慢节奏。")
+                }
+                return ("bolt.fill", .apricot, "\(label)当前消耗偏快，可能在重置前用完，可换轻量模型或放慢节奏。")
             }
             return ("bolt.fill", .apricot, "\(label)已用完，可切换模型或等待重置。")
         }

@@ -170,23 +170,30 @@ struct WidgetView: View {
                 }
                 .padding(2)
                 .background(Color(0xE8ECF4).opacity(0.8), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
                 .animation(reduced ? nil : .spring(duration: 0.28, bounce: 0.14), value: monitor.provider)
 
-                Spacer(minLength: 2)
+                Spacer(minLength: 4)
 
                 Button {
                     openPanel(.explanation)
                 } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.tertiaryInk)
-                        .frame(width: 22, height: 22)
+                    HStack(spacing: 3) {
+                        Text("按速率预计")
+                            .font(.round(10, .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Color.tertiaryInk)
+                    .frame(height: 22)
                 }
                 .buttonStyle(Press())
-                .help("查看用量与预测依据")
+                .help("查看用量与详细预测依据")
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if showFiveHour {
                     compactGaugeTile(kind: .fiveHour, forecast: fiveHour)
                     Rectangle()
@@ -235,7 +242,7 @@ struct WidgetView: View {
         Button {
             openPanel(.explanation)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 BreathGauge(kind: kind, remaining: forecast.remaining, stale: forecast.stale, compact: true, fixedDiameter: 44)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
@@ -252,7 +259,7 @@ struct WidgetView: View {
                         .font(.round(11.5, .semibold))
                         .foregroundStyle(predictionColor(forecast))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.76)
+                        .minimumScaleFactor(0.66)
                     Text(compactReset(forecast))
                         .font(.round(10))
                         .foregroundStyle(Color.tertiaryInk)
@@ -265,6 +272,7 @@ struct WidgetView: View {
         }
         .buttonStyle(Press())
         .frame(maxWidth: .infinity, alignment: .leading)
+        .help(compactQuotaTooltip(kind: kind, forecast: forecast))
     }
 
     private func compactPrediction(_ forecast: Forecast) -> String {
@@ -273,12 +281,46 @@ struct WidgetView: View {
         if forecast.remaining == 0 { return "已用完" }
         if forecast.sample?.reset == .distantFuture { return "尚未使用" }
         if let eta = forecast.untilEmpty {
-            if !forecast.atRisk { return forecast.historical ? "估可用至重置" : "可用至重置" }
-            let prefix = forecast.historical ? "估 " : "可用 "
+            if !forecast.atRisk { return forecast.historical ? "估算可用至重置" : "预计可用至重置" }
+            let prefix = forecast.historical ? "估算可用 " : "预计可用 "
             return prefix + ClockText.duration(eta)
         }
         if forecast.ratePerSecond == 0 { return "无消耗" }
         return "采样中"
+    }
+
+    private func compactQuotaTooltip(kind: WindowKind, forecast: Forecast) -> String {
+        let label = kind == .fiveHour ? "5 小时额度" : "每周额度"
+        guard let sample = forecast.sample else {
+            return "\(label)：暂无当前周期记录，点击查看详情"
+        }
+        if forecast.stale {
+            return "\(label)：采样时间较早，等待获取最新余额"
+        }
+        if forecast.remaining == 0 {
+            return "\(label)：本周期额度已用完，约 \(ClockText.duration(forecast.untilReset))后重置"
+        }
+        if sample.reset == .distantFuture {
+            return "\(label)：本周期尚未使用，开始消耗后会记录重置时间并估算"
+        }
+        if let rate = forecast.ratePerSecond {
+            if rate == 0 {
+                return "\(label)：近期无消耗，约 \(ClockText.duration(forecast.untilReset))后重置"
+            }
+            let unit = kind == .weekly ? "天" : "小时"
+            let perUnit = rate * (kind == .weekly ? 86400 : 3600)
+            let speed = String(format: "%.1f%%/%@", perUnit, unit)
+            let basis = forecast.historical ? "参考历史/本周期平均速度" : "按近期平均消耗速度"
+            if let eta = forecast.untilEmpty {
+                let relation = forecast.atRisk ? "早于重置" : "晚于重置"
+                return "\(basis)（约 \(speed)），预计可用 \(ClockText.duration(eta))，\(relation)"
+            }
+        }
+        if forecast.span > 0 {
+            let needed = max(60, forecast.minimumSpan - forecast.span)
+            return "\(label)：已连续采样 \(ClockText.duration(forecast.span))，还需约 \(ClockText.duration(needed)) 完成初次估算"
+        }
+        return "\(label)：正在积累采样记录，点击查看预测依据"
     }
 
     private func compactReset(_ forecast: Forecast) -> String {
@@ -298,8 +340,12 @@ struct WidgetView: View {
         if let (kind, data) = pairs.filter({ $0.1.atRisk && !$0.1.historical })
             .max(by: { ($0.1.reduction ?? 100) < ($1.1.reduction ?? 100) }) {
             let label = kind == .weekly ? "周额度" : "5 小时额度"
-            if let reduction = data.reduction {
-                return ("bolt.fill", .apricot, "\(label)可能提前用完，建议降量约 \(reduction)% 或换模型", false)
+            if let eta = data.untilEmpty, eta > 0 {
+                let early = max(0, data.untilReset - eta)
+                if early >= 60 {
+                    return ("bolt.fill", .apricot, "\(label)消耗偏快，预计比重置早 \(ClockText.duration(early)) 用完，可换轻量模型", false)
+                }
+                return ("bolt.fill", .apricot, "\(label)消耗偏快，可能在重置前用完，可换轻量模型", false)
             }
             return ("bolt.fill", .apricot, "\(label)已用完，可切换模型或等待重置", false)
         }

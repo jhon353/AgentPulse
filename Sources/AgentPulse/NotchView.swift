@@ -1229,12 +1229,17 @@ struct NotchView: View {
                     controller.collapse()
                     onOpenPanel(.explanation)
                 } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.45))
+                    HStack(spacing: 3.5) {
+                        Text("按当前速率预计")
+                            .font(.round(10, .medium))
+                            .lineLimit(1)
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.48))
                 }
                 .buttonStyle(Press())
-                .help("查看详细预测依据")
+                .help("查看采样时间与详细预测依据")
             }
 
             HStack(spacing: 8) {
@@ -1285,6 +1290,8 @@ struct NotchView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .help(darkQuotaTooltip(kind: kind, forecast: forecast))
     }
 
     private func darkPrediction(_ forecast: Forecast) -> String {
@@ -1293,12 +1300,46 @@ struct NotchView: View {
         if forecast.remaining == 0 { return "已用完" }
         if forecast.sample?.reset == .distantFuture { return "尚未使用" }
         if let eta = forecast.untilEmpty {
-            if !forecast.atRisk { return forecast.historical ? "估可用至重置" : "可用至重置" }
-            let prefix = forecast.historical ? "估 " : "可用 "
+            if !forecast.atRisk { return forecast.historical ? "估算可用至重置" : "预计可用至重置" }
+            let prefix = forecast.historical ? "估算可用 " : "预计可用 "
             return prefix + ClockText.duration(eta)
         }
         if forecast.ratePerSecond == 0 { return "无消耗" }
         return "采样中"
+    }
+
+    private func darkQuotaTooltip(kind: WindowKind, forecast: Forecast) -> String {
+        let label = kind == .fiveHour ? "5 小时额度" : "每周额度"
+        guard let sample = forecast.sample else {
+            return "\(label)：暂无当前周期记录，点击右上角查看详情"
+        }
+        if forecast.stale {
+            return "\(label)：采样时间较早，等待获取最新余额"
+        }
+        if forecast.remaining == 0 {
+            return "\(label)：本周期额度已用完，约 \(ClockText.duration(forecast.untilReset))后重置"
+        }
+        if sample.reset == .distantFuture {
+            return "\(label)：本周期尚未使用，开始消耗后会记录重置时间并估算"
+        }
+        if let rate = forecast.ratePerSecond {
+            if rate == 0 {
+                return "\(label)：近期无消耗，约 \(ClockText.duration(forecast.untilReset))后重置"
+            }
+            let unit = kind == .weekly ? "天" : "小时"
+            let perUnit = rate * (kind == .weekly ? 86400 : 3600)
+            let speed = String(format: "%.1f%%/%@", perUnit, unit)
+            let basis = forecast.historical ? "参考历史/本周期平均速度" : "按近期平均消耗速度"
+            if let eta = forecast.untilEmpty {
+                let relation = forecast.atRisk ? "早于重置" : "晚于重置"
+                return "\(basis)（约 \(speed)），预计可用 \(ClockText.duration(eta))，\(relation)"
+            }
+        }
+        if forecast.span > 0 {
+            let needed = max(60, forecast.minimumSpan - forecast.span)
+            return "\(label)：已连续采样 \(ClockText.duration(forecast.span))，还需约 \(ClockText.duration(needed)) 完成初次估算"
+        }
+        return "\(label)：正在积累采样记录，点击右上角查看预测依据"
     }
 
     private func darkReset(_ forecast: Forecast) -> String {
