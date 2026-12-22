@@ -28,7 +28,8 @@ public struct AgentRun: Identifiable, Codable, Sendable, Equatable {
     public var folder: String?
     public var inferred: Bool
     public var summary: String
-    public init(id: String, provider: Provider, title: String, project: String, status: RunStatus, detail: String, started: Date, updated: Date, model: String = "", folder: String? = nil, inferred: Bool = false, summary: String = "") {
+    public var client: String
+    public init(id: String, provider: Provider, title: String, project: String, status: RunStatus, detail: String, started: Date, updated: Date, model: String = "", folder: String? = nil, inferred: Bool = false, summary: String = "", client: String = "") {
         self.id = id
         self.provider = provider
         self.title = title
@@ -41,6 +42,7 @@ public struct AgentRun: Identifiable, Codable, Sendable, Equatable {
         self.folder = folder
         self.inferred = inferred
         self.summary = summary
+        self.client = client
     }
 
     public var previewText: String {

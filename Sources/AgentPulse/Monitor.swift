@@ -8,6 +8,11 @@ private actor Reader {
     private let codex = CodexReader()
     private let antigravity = AntigravityReader()
     private var cached: [Provider: SourceSnapshot] = [:]
+
+    func setExtraCodexRoots(_ roots: [URL]) {
+        codex.updateExtraRoots(roots)
+    }
+
     func poll(providers: Set<Provider> = Set(Provider.allCases)) -> [Provider: SourceSnapshot] {
         let now = Date()
         if providers.contains(.codex) || cached[.codex] == nil {
@@ -32,6 +37,26 @@ extension RunStatus {
         case .completed: "已完成"
         case .stopped: "已中断"
         case .unknown: "状态未知"
+        }
+    }
+}
+
+extension AgentRun {
+    var displaySource: String {
+        client.isEmpty ? provider.name : "\(provider.name) · \(client)"
+    }
+
+    var openActionTitle: String {
+        switch provider {
+        case .codex: client == "Orca" ? "切换到 Orca" : "打开 Codex 会话"
+        case .antigravity: "切换到 Antigravity"
+        }
+    }
+
+    var openActionHelp: String {
+        switch provider {
+        case .codex: client == "Orca" ? "切换到 Orca 查看该会话" : "在 Codex 中打开该会话"
+        case .antigravity: "切换到 Antigravity"
         }
     }
 }
@@ -96,6 +121,9 @@ final class Monitor: ObservableObject {
     private var agyHistory: [String: [UsageSample]] = [:]
     @Published private(set) var codexBusy = false
     @Published private(set) var codexNote = "正在同步当前 Codex 账号…"
+    @Published private(set) var customCodexRoots: [URL] = []
+    @Published private(set) var extraDetectedCodexRoots: [CodexRoot] = []
+    @Published var codexRootError: String?
     private var codexUsage = CodexUsageState(saved: UserDefaults.standard.data(forKey: "codexUsageByAccount"))
     private var codexRequest: Task<Void, Never>?
     private var lastCodexPoll = Date.distantPast
@@ -140,6 +168,21 @@ final class Monitor: ObservableObject {
         }
         switch run.provider {
         case .codex:
+            if run.client == "Orca" {
+                let orcaURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.stablyai.orca")
+                    ?? URL(fileURLWithPath: "/Applications/Orca.app")
+                if FileManager.default.fileExists(atPath: orcaURL.path) {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: orcaURL, configuration: config)
+                    return
+                }
+                if let url = URL(string: "orca://"),
+                   NSWorkspace.shared.urlForApplication(toOpen: url) != nil {
+                    NSWorkspace.shared.open(url)
+                    return
+                }
+            }
             let rawID = run.id.hasPrefix("codex:") ? String(run.id.dropFirst("codex:".count)) : run.id
             if !demo, !rawID.isEmpty,
                rawID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
@@ -256,16 +299,70 @@ final class Monitor: ObservableObject {
             agyGroups = history.keys.sorted()
         }
         if !agyEnabled { agyNote = "已关闭自动采样" }
+        if let storedRoots = UserDefaults.standard.stringArray(forKey: "customCodexRoots") {
+            customCodexRoots = storedRoots.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
+        }
+        refreshDetectedCodexRoots()
         syncLoginItemStatus()
+    }
+
+    func refreshDetectedCodexRoots() {
+        let all = CodexDiscovery.discoverRoots(
+            extraRoots: customCodexRoots,
+            envCodexHome: ProcessInfo.processInfo.environment["CODEX_HOME"]
+        )
+        extraDetectedCodexRoots = all.filter { !$0.isPrimary && !$0.isCustom }
+    }
+
+    @discardableResult
+    func addCustomCodexRoot(_ rawURL: URL) -> Bool {
+        codexRootError = nil
+        guard let normalized = CodexDiscovery.normalizeRoot(rawURL) else {
+            codexRootError = "该目录未包含可读的 sessions 文件夹，请选择 Codex 数据目录（或其 sessions 子目录）。"
+            return false
+        }
+        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").standardizedFileURL
+        if normalized.resolvingSymlinksInPath() == defaultRoot.resolvingSymlinksInPath() {
+            codexRootError = "默认 ~/.codex 目录已在监控中，无需重复添加。"
+            return false
+        }
+        if customCodexRoots.contains(where: { $0.resolvingSymlinksInPath() == normalized.resolvingSymlinksInPath() }) {
+            codexRootError = "该目录已在自定义列表中。"
+            return false
+        }
+        customCodexRoots.append(normalized)
+        persistCustomCodexRoots()
+        return true
+    }
+
+    func removeCustomCodexRoot(_ url: URL) {
+        codexRootError = nil
+        customCodexRoots.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
+        persistCustomCodexRoots()
+    }
+
+    private func persistCustomCodexRoots() {
+        UserDefaults.standard.set(customCodexRoots.map(\.path), forKey: "customCodexRoots")
+        refreshDetectedCodexRoots()
+        watcher.updateExtraCodexRoots(customCodexRoots)
+        updateWatchStatus()
+        Task {
+            await reader.setExtraCodexRoots(customCodexRoots)
+            await refresh(providers: [.codex])
+        }
     }
 
     func start() {
         guard polling == nil else { return }
+        watcher.updateExtraCodexRoots(customCodexRoots)
         watcher.start { [weak self] providers in
             Task { await self?.refresh(providers: providers) }
         }
         updateWatchStatus()
         polling = Task { [weak self] in
+            if let self {
+                await self.reader.setExtraCodexRoots(self.customCodexRoots)
+            }
             var lastWatcherMaintenance = Date()
             while !Task.isCancelled {
                 await self?.refresh()
@@ -274,6 +371,7 @@ final class Monitor: ObservableObject {
                 guard let self, !Task.isCancelled else { break }
                 if Date().timeIntervalSince(lastWatcherMaintenance) >= 30 {
                     lastWatcherMaintenance = Date()
+                    self.refreshDetectedCodexRoots()
                     self.watcher.rebuildStreamIfNeeded()
                     self.updateWatchStatus()
                 }
@@ -518,16 +616,18 @@ final class Monitor: ObservableObject {
             let events = tracker.updateEvents(ordered, now: currentNow)
             hasEvents = !events.waiting.isEmpty || !events.completed.isEmpty
             for run in events.waiting {
+                let sourceTitle = run.client.isEmpty ? run.provider.name : "\(run.provider.name) (\(run.client))"
                 notify(
-                    title: "\(run.provider.name) · 等待你确认",
+                    title: "\(sourceTitle) · 等待你确认",
                     message: run.summary.isEmpty ? "\(run.title)（\(run.detail)）" : "\(run.title)\n\(run.summary)",
                     runID: run.id
                 )
                 onTaskWaiting?(run)
             }
             for run in events.completed {
+                let sourceTitle = run.client.isEmpty ? run.provider.name : "\(run.provider.name) (\(run.client))"
                 notify(
-                    title: "\(run.provider.name) · 任务完成",
+                    title: "\(sourceTitle) · 任务完成",
                     message: run.summary.isEmpty ? run.title : "\(run.title)\n\(run.summary)",
                     runID: run.id
                 )
@@ -546,10 +646,21 @@ final class Monitor: ObservableObject {
             // account snapshot as a whole, including any absent quota windows.
             let logs = source[.codex]?.samples ?? []
             nextSamples.removeAll { $0.provider == .codex }
+            var codexNoteText = codexNote
             if !codexBusy || codexUsage.synced {
-                nextSamples += codexUsage.readings(logs: logs, manual: manual.filter { $0.provider == .codex })
+                if !codexUsage.synced && !codexUsage.login.hasAuth && !logs.isEmpty {
+                    // Pure Orca / custom-home fallback: CodexReader already strictly isolated
+                    // `logs` to the single most-active extra directory (zero subprocesses).
+                    let latestDate = logs.map(\.date).max() ?? .distantPast
+                    let activeKinds = Set(logs.filter { $0.date == latestDate }.map(\.kind))
+                    let codexManual = manual.filter { $0.provider == .codex && activeKinds.contains($0.kind) }
+                    nextSamples += logs.filter { activeKinds.contains($0.kind) } + codexManual
+                    codexNoteText = "默认目录未登录，已从扩展目录会话日志只读估算额度"
+                } else {
+                    nextSamples += codexUsage.readings(logs: logs, manual: manual.filter { $0.provider == .codex })
+                }
             }
-            nextNotes[.codex] = codexNote
+            nextNotes[.codex] = codexNoteText
             if !hasAgy { nextSamples += manual.filter { $0.provider == .antigravity } }
             if hasAgy { nextSamples += agyHistory[activeAgyGroup] ?? [] }
         }

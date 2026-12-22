@@ -55,7 +55,7 @@ struct Activity: View {
     private var matches: [AgentRun] {
         monitor.runs.filter {
             (filter == nil || $0.provider == filter) && (search.isEmpty ||
-            [$0.title, $0.project, $0.provider.name, $0.model].joined(separator: " ").localizedCaseInsensitiveContains(search))
+            [$0.title, $0.project, $0.provider.name, $0.client, $0.model].joined(separator: " ").localizedCaseInsensitiveContains(search))
         }
     }
     var body: some View {
@@ -220,7 +220,7 @@ private struct TaskCard: View {
                                     .lineLimit(expanded ? 4 : 1).truncationMode(.tail)
                             }
                             HStack(spacing: 6) {
-                                Text(run.provider.name).fontWeight(.medium).fixedSize()
+                                Text(run.displaySource).fontWeight(.medium).fixedSize()
                                 if run.project != run.provider.name && !run.project.isEmpty {
                                     Text("·")
                                     Text(run.project).truncationMode(.middle)
@@ -326,7 +326,7 @@ private struct TaskCard: View {
                         Button {
                             monitor.openSession(for: run)
                         } label: {
-                            Label(run.provider == .codex ? "在 Codex 中打开会话" : "切换到 Antigravity", systemImage: "arrow.up.forward.app")
+                            Label(run.openActionTitle, systemImage: "arrow.up.forward.app")
                         }.buttonStyle(.link)
                         if let folder = run.folder {
                             Button {
@@ -369,7 +369,7 @@ private struct TaskCard: View {
                 .foregroundStyle(hovered ? Color.ink : Color.quiet)
                 .frame(width: 26, height: 26)
                 .background(Color(0xEFF2F8), in: Circle())
-        }.buttonStyle(Press()).help(run.provider == .codex ? "在 Codex 中打开该会话" : "切换到 Antigravity")
+        }.buttonStyle(Press()).help(run.openActionHelp)
     }
 }
 

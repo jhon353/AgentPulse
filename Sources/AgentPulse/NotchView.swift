@@ -33,11 +33,13 @@ struct NotchGeometry {
                 hasPhysicalNotch: true
             )
         }
+        let rawMenuBar = screen.map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 0
+        let barHeight: CGFloat = (rawMenuBar >= 22 && rawMenuBar <= 40) ? rawMenuBar : 30
         return NotchGeometry(
             screenFrame: frame,
             notchCenterX: frame.midX,
             notchWidth: 168,
-            notchHeight: 30,
+            notchHeight: barHeight,
             hasPhysicalNotch: false
         )
     }
@@ -57,20 +59,26 @@ struct NotchGeometry {
     }
 
     var collapsedPanelFrame: NSRect {
-        let w = even(collapsedBodyWidth + closedEarRadius * 2 + 12)
-        let h = notchHeight + 6
+        let w = even(collapsedBodyWidth + closedEarRadius * 2 + 4)
+        let h = notchHeight + 2
         return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
     }
 
     var toastPanelFrame: NSRect {
-        let w = even(toastBodyWidth + openEarRadius * 2 + 24)
-        let h = toastHeight + 18
+        let w = even(toastBodyWidth + openEarRadius * 2 + 80)
+        let h = toastHeight + 48
         return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
     }
 
     var expandedPanelFrame: NSRect {
-        let w = even(expandedBodyWidth + openEarRadius * 2 + 28)
-        let h = expandedHeight + 24
+        let w = even(expandedBodyWidth + openEarRadius * 2 + 104)
+        let h = expandedHeight + 60
+        return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
+    }
+
+    var expandedVisibleFrame: NSRect {
+        let w = even(expandedBodyWidth + openEarRadius * 2)
+        let h = expandedHeight
         return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
     }
 }
@@ -303,13 +311,24 @@ final class NotchController: ObservableObject {
     }
 
     private func installClickMonitors() {
-        guard globalClickMonitor == nil else { return }
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isOpen, let panel = self.panel else { return }
-                if !panel.frame.contains(NSEvent.mouseLocation) {
-                    self.collapse()
+        if globalClickMonitor == nil {
+            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.isOpen else { return }
+                    if !self.geometry.expandedVisibleFrame.contains(NSEvent.mouseLocation) {
+                        self.collapse()
+                    }
                 }
+            }
+        }
+        if localClickMonitor == nil {
+            localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                guard let self, self.isOpen, event.window === self.panel else { return event }
+                if !self.geometry.expandedVisibleFrame.contains(NSEvent.mouseLocation) {
+                    self.collapse()
+                    return nil
+                }
+                return event
             }
         }
     }
@@ -420,7 +439,11 @@ struct NotchView: View {
                             endPoint: .bottom
                         )
                     )
-                    .shadow(color: .black.opacity(open ? 0.48 : (hasToast ? 0.38 : 0.16)), radius: open ? 18 : (hasToast ? 12 : 4), y: open ? 8 : (hasToast ? 5 : 2))
+                    .shadow(
+                        color: .black.opacity(open ? 0.28 : (hasToast ? 0.24 : 0)),
+                        radius: open ? 14 : (hasToast ? 10 : 0),
+                        y: open ? 6 : (hasToast ? 4 : 0)
+                    )
 
                 ZStack(alignment: .top) {
                     if open {
@@ -535,7 +558,7 @@ struct NotchView: View {
                     .background(accent, in: Capsule())
                 }
                 .buttonStyle(Press())
-                .help(run.provider == .codex ? "在 Codex 中打开该会话" : "切换到 Antigravity")
+                .help(run.openActionHelp)
 
                 if isWaiting {
                     Button {
@@ -977,6 +1000,13 @@ struct NotchView: View {
                                     .lineLimit(isExp ? 3 : 1)
                             }
                             HStack(spacing: 4) {
+                                if !run.client.isEmpty {
+                                    Text(run.client)
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(Color(0x88B4FF))
+                                        .fixedSize()
+                                    Text("·")
+                                }
                                 let label = (run.project != run.provider.name && !run.project.isEmpty) ? run.project : run.provider.name
                                 Text(label).truncationMode(.middle)
                                 if running && !run.detail.isEmpty {
@@ -1104,7 +1134,7 @@ struct NotchView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
                     HStack(spacing: 6) {
-                        Text(run.provider.name).fontWeight(.medium)
+                        Text(run.displaySource).fontWeight(.medium)
                         if !run.model.isEmpty {
                             Text("·")
                             Text(run.model)
@@ -1121,7 +1151,7 @@ struct NotchView: View {
                             controller.collapse()
                             monitor.openSession(for: run)
                         } label: {
-                            Label(run.provider == .codex ? "打开会话" : "切到应用", systemImage: "arrow.up.forward.app")
+                            Label(run.openActionTitle, systemImage: "arrow.up.forward.app")
                         }
                         .buttonStyle(.link)
                         if let folder = run.folder {
@@ -1181,7 +1211,7 @@ struct NotchView: View {
                 .background(Color.white.opacity(0.14), in: Circle())
         }
         .buttonStyle(Press())
-        .help(run.provider == .codex ? "在 Codex 中打开该会话" : "切换到 Antigravity")
+        .help(run.openActionHelp)
     }
 
     private var darkQuotaCard: some View {

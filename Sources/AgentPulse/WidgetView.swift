@@ -628,6 +628,13 @@ private struct CompactTaskCard: View {
                                     .truncationMode(.tail)
                             }
                             HStack(spacing: 4) {
+                                if !run.client.isEmpty {
+                                    Text(run.client)
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(Color.ocean)
+                                        .fixedSize()
+                                    Text("·")
+                                }
                                 let label = (run.project != run.provider.name && !run.project.isEmpty) ? run.project : run.provider.name
                                 Text(label)
                                     .truncationMode(.middle)
@@ -763,7 +770,7 @@ private struct CompactTaskCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Divider()
                     HStack(spacing: 6) {
-                        Text(run.provider.name).fontWeight(.medium)
+                        Text(run.displaySource).fontWeight(.medium)
                         if !run.model.isEmpty {
                             Text("·")
                             Text(run.model).textSelection(.enabled)
@@ -781,7 +788,7 @@ private struct CompactTaskCard: View {
                         Button {
                             monitor.openSession(for: run)
                         } label: {
-                            Label(run.provider == .codex ? "打开 Codex 会话" : "切换到 Antigravity", systemImage: "arrow.up.forward.app")
+                            Label(run.openActionTitle, systemImage: "arrow.up.forward.app")
                         }
                         .buttonStyle(.link)
                         if let folder = run.folder {
@@ -848,6 +855,6 @@ private struct CompactTaskCard: View {
                 .background(Color(0xEFF2F8), in: Circle())
         }
         .buttonStyle(Press())
-        .help(run.provider == .codex ? "在 Codex 中打开该会话" : "切换到 Antigravity")
+        .help(run.openActionHelp)
     }
 }

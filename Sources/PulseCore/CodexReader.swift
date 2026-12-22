@@ -1,44 +1,217 @@
 import Foundation
 
+public struct CodexRoot: Equatable, Hashable, Sendable, Identifiable {
+    public let url: URL
+    public let label: String
+    public let isPrimary: Bool
+    public let isOrca: Bool
+    public let isCustom: Bool
+    public var id: String { url.path }
+
+    public init(url: URL, label: String, isPrimary: Bool, isOrca: Bool, isCustom: Bool) {
+        self.url = url.standardizedFileURL
+        self.label = label
+        self.isPrimary = isPrimary
+        self.isOrca = isOrca
+        self.isCustom = isCustom
+    }
+}
+
+public enum CodexDiscovery {
+    public static func isOrcaPath(_ url: URL) -> Bool {
+        let lower = url.standardizedFileURL.path.lowercased()
+        return lower.contains("/library/application support/orca/")
+            || lower.hasSuffix("/library/application support/orca")
+            || lower.contains("/.local/share/orca/")
+            || lower.hasSuffix("/.local/share/orca")
+    }
+
+    /// Validates and normalizes a user-selected or configured CODEX_HOME directory.
+    /// Accepts either `<codex_home>` containing a readable `sessions/` directory,
+    /// or `<codex_home>/sessions` directly (returning its parent). Rejects arbitrary
+    /// broad folders (such as `~` or `~/Documents`) to prevent recursive scans and TCC prompts.
+    public static func normalizeRoot(_ url: URL) -> URL? {
+        guard url.isFileURL else { return nil }
+        let standardized = url.standardizedFileURL
+        let files = FileManager.default
+        let checkKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+
+        if standardized.lastPathComponent == "sessions" {
+            let parent = standardized.deletingLastPathComponent().standardizedFileURL
+            guard parent.path != "/",
+                  let vals = try? standardized.resourceValues(forKeys: checkKeys),
+                  vals.isDirectory == true, vals.isSymbolicLink != true,
+                  files.isReadableFile(atPath: standardized.path) else { return nil }
+            return parent
+        }
+
+        let sessionsDir = standardized.appendingPathComponent("sessions", isDirectory: true)
+        guard let vals = try? sessionsDir.resourceValues(forKeys: checkKeys),
+              vals.isDirectory == true, vals.isSymbolicLink != true,
+              files.isReadableFile(atPath: sessionsDir.path) else { return nil }
+        return standardized
+    }
+
+    /// Discovers Codex home directories:
+    /// 1. System default `~/.codex`
+    /// 2. Orca runtime & multi-account homes (`~/Library/Application Support/orca/...` and `~/.local/share/orca/...`)
+    /// 3. Ambient `$CODEX_HOME` (when using the real user home)
+    /// 4. User-configured custom directories
+    public static func discoverRoots(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        extraRoots: [URL] = [],
+        envCodexHome: String? = nil,
+        includePrimaryWithoutSessions: Bool = false
+    ) -> [CodexRoot] {
+        var result: [CodexRoot] = []
+        var seen = Set<AnyHashable>()
+        let files = FileManager.default
+
+        func dedupeKey(for url: URL) -> AnyHashable {
+            if let id = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? AnyHashable {
+                return id
+            }
+            return url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        }
+
+        func appendIfNew(_ rawURL: URL, label: String, isPrimary: Bool, isOrca: Bool, isCustom: Bool, requireSessions: Bool = true) {
+            let candidate: URL
+            if requireSessions {
+                guard let normalized = normalizeRoot(rawURL) else { return }
+                candidate = normalized
+            } else {
+                var isDir: ObjCBool = false
+                guard files.fileExists(atPath: rawURL.path, isDirectory: &isDir), isDir.boolValue else { return }
+                candidate = rawURL.standardizedFileURL
+            }
+            let key = dedupeKey(for: candidate)
+            guard seen.insert(key).inserted else { return }
+            result.append(CodexRoot(url: candidate, label: label, isPrimary: isPrimary, isOrca: isOrca, isCustom: isCustom))
+        }
+
+        // 1. Primary default ~/.codex
+        let primary = home.appendingPathComponent(".codex", isDirectory: true)
+        appendIfNew(primary, label: "Codex", isPrimary: true, isOrca: false, isCustom: false,
+                    requireSessions: !includePrimaryWithoutSessions)
+
+        // 2. Orca managed runtime & multi-account hot-swap homes
+        let orcaUserDataCandidates = [
+            home.appendingPathComponent("Library/Application Support/orca", isDirectory: true),
+            home.appendingPathComponent("Library/Application Support/Orca", isDirectory: true)
+        ]
+        var seenOrcaBases = Set<AnyHashable>()
+        for base in orcaUserDataCandidates {
+            var isDir: ObjCBool = false
+            guard files.fileExists(atPath: base.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard seenOrcaBases.insert(dedupeKey(for: base)).inserted else { continue }
+
+            let runtimeHome = base.appendingPathComponent("codex-runtime-home/home", isDirectory: true)
+            appendIfNew(runtimeHome, label: "Orca", isPrimary: false, isOrca: true, isCustom: false)
+
+            let accountsRoot = base.appendingPathComponent("codex-accounts", isDirectory: true)
+            for accountHome in childHomes(under: accountsRoot) {
+                appendIfNew(accountHome, label: "Orca", isPrimary: false, isOrca: true, isCustom: false)
+            }
+        }
+
+        let guestAccountsRoot = home.appendingPathComponent(".local/share/orca/codex-accounts", isDirectory: true)
+        for accountHome in childHomes(under: guestAccountsRoot) {
+            appendIfNew(accountHome, label: "Orca", isPrimary: false, isOrca: true, isCustom: false)
+        }
+
+        // 3. Ambient $CODEX_HOME if provided
+        if let envPath = envCodexHome?.trimmingCharacters(in: .whitespacesAndNewlines), !envPath.isEmpty {
+            let envURL = URL(fileURLWithPath: envPath, isDirectory: true)
+            let orca = isOrcaPath(envURL)
+            appendIfNew(envURL, label: orca ? "Orca" : envURL.lastPathComponent, isPrimary: false, isOrca: orca, isCustom: false)
+        }
+
+        // 4. User-configured custom directories
+        for extra in extraRoots {
+            let orca = isOrcaPath(extra)
+            let label = orca ? "Orca" : extra.standardizedFileURL.lastPathComponent
+            appendIfNew(extra, label: label, isPrimary: false, isOrca: orca, isCustom: true)
+        }
+
+        return result
+    }
+
+    private static func childHomes(under accountsRoot: URL) -> [URL] {
+        let files = FileManager.default
+        guard let entries = try? files.contentsOfDirectory(
+            at: accountsRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return entries.compactMap { entry in
+            guard let vals = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  vals.isDirectory == true, vals.isSymbolicLink != true else { return nil }
+            return entry.appendingPathComponent("home", isDirectory: true)
+        }
+    }
+}
+
 /// Read on the monitor's serial queue. Never opens auth.json or starts the CLI.
 public final class CodexReader {
-    private let root: URL
+    private let home: URL
+    private let envCodexHome: String?
+    private var extraRoots: [URL]
     private var sessions: [URL: Rollout] = [:]
-    private var titles: [String: String] = [:]
-    private var indexModified: Date?
+    private var titleCaches: [URL: (modified: Date, titles: [String: String])] = [:]
 
-    public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
-        root = home.appendingPathComponent(".codex", isDirectory: true)
+    public init(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        extraRoots: [URL] = [],
+        envCodexHome: String? = nil
+    ) {
+        self.home = home.standardizedFileURL
+        self.extraRoots = extraRoots
+        if let envCodexHome {
+            self.envCodexHome = envCodexHome
+        } else if home.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL {
+            self.envCodexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
+        } else {
+            self.envCodexHome = nil
+        }
+    }
+
+    public func updateExtraRoots(_ roots: [URL]) {
+        extraRoots = roots
+    }
+
+    public func discoveredRoots() -> [CodexRoot] {
+        CodexDiscovery.discoverRoots(home: home, extraRoots: extraRoots, envCodexHome: envCodexHome)
     }
 
     public func read(now: Date = Date()) -> SourceSnapshot {
         let cutoff = now.addingTimeInterval(-WindowKind.weekly.duration)
-        let directory = root.appendingPathComponent("sessions", isDirectory: true)
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]
-        var incomplete = false
-        guard FileManager.default.isReadableFile(atPath: directory.path),
-              let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys),
-                  options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in
-                      incomplete = true
-                      return true
-                  }) else {
+        let roots = discoveredRoots()
+        guard !roots.isEmpty else {
             sessions.removeAll()
+            titleCaches.removeAll()
             return SourceSnapshot(note: "未找到可读的 Codex 会话目录")
         }
 
         // A thread can be resumed months after its creation date, so use mtime, not the date in its path.
+        var incomplete = false
         var recent: [CodexLogFile] = []
-        for case let url as URL in files where url.pathExtension == "jsonl" {
-            guard let values = try? url.resourceValues(forKeys: keys),
-                  values.isRegularFile == true, values.isSymbolicLink != true,
-                  let modified = values.contentModificationDate, modified >= cutoff,
-                  let size = values.fileSize else { continue }
-            recent.append(CodexLogFile(url: url, modified: modified, size: size, identifier: values.fileResourceIdentifier as? AnyHashable))
+        for root in roots {
+            let directory = root.url.appendingPathComponent("sessions", isDirectory: true)
+            enumerateSessionLogs(in: directory, root: root, cutoff: cutoff, depth: 0, maxDepth: 4,
+                                 into: &recent, incomplete: &incomplete)
         }
         recent.sort { $0.modified > $1.modified }
-        refreshTitles()
+
+        let activeRootURLs = Set(roots.map(\.url))
+        titleCaches = titleCaches.filter { activeRootURLs.contains($0.key) }
+        for root in roots {
+            refreshTitles(for: root.url)
+        }
+
         var next: [URL: Rollout] = [:]
         var runs: [String: AgentRun] = [:]
+        var primarySamples: [UsageSample] = []
+        var extraSamplesByRoot: [URL: (latest: Date, samples: [UsageSample])] = [:]
         var snapshot = SourceSnapshot()
         let limit = 256
         for file in recent.prefix(limit) {
@@ -52,16 +225,47 @@ public final class CodexReader {
                 }
                 next[file.url] = log
                 guard !log.internalThread else { return }
-                if let run = log.run(named: titles[log.id], now: now), run.updated >= cutoff,
-                   run.updated <= now.addingTimeInterval(60), run.updated > (runs[run.id]?.updated ?? .distantPast) {
-                    runs[run.id] = run
+                let title = titleCaches[file.root.url]?.titles[log.id]
+                let client = (file.root.isOrca || log.isOrcaOriginator) ? "Orca" : ""
+                if let run = log.run(named: title, client: client, now: now), run.updated >= cutoff,
+                   run.updated <= now.addingTimeInterval(60) {
+                    if let existing = runs[run.id] {
+                        if run.updated > existing.updated || (run.updated == existing.updated && !run.client.isEmpty && existing.client.isEmpty) {
+                            runs[run.id] = run
+                        }
+                    } else {
+                        runs[run.id] = run
+                    }
                 }
-                snapshot.samples.append(contentsOf: log.samples.filter { $0.date >= cutoff })
+                let recentSamples = log.samples.filter { $0.date >= cutoff }
+                if !recentSamples.isEmpty {
+                    if file.root.isPrimary {
+                        primarySamples.append(contentsOf: recentSamples)
+                    } else {
+                        var bucket = extraSamplesByRoot[file.root.url] ?? (.distantPast, [])
+                        if let maxDate = recentSamples.map(\.date).max(), maxDate > bucket.latest {
+                            bucket.latest = maxDate
+                        }
+                        bucket.samples.append(contentsOf: recentSamples)
+                        extraSamplesByRoot[file.root.url] = bucket
+                    }
+                }
             }
         }
         sessions = next
         snapshot.runs = runs.values.sorted { $0.updated > $1.updated }
-        snapshot.samples.sort { $0.date < $1.date }
+
+        // Strictly isolate quota samples by account home: never mix extra/Orca account
+        // rate-limit samples into the primary ~/.codex account's forecast series.
+        // Only fall back to the single most-active extra home when ~/.codex has no auth & no samples.
+        let primaryAuthPath = home.appendingPathComponent(".codex/auth.json").path
+        let primaryHasAuth = FileManager.default.fileExists(atPath: primaryAuthPath)
+        if !primarySamples.isEmpty || primaryHasAuth {
+            snapshot.samples = primarySamples.sorted { $0.date < $1.date }
+        } else if let bestExtra = extraSamplesByRoot.values.max(by: { $0.latest < $1.latest }) {
+            snapshot.samples = bestExtra.samples.sorted { $0.date < $1.date }
+        }
+
         if incomplete {
             snapshot.note = "部分 Codex 记录暂时无法读取"
         } else if recent.count > limit {
@@ -74,28 +278,64 @@ public final class CodexReader {
         return snapshot
     }
 
-    private func refreshTitles() {
-        let url = root.appendingPathComponent("session_index.jsonl")
-        guard let attrs = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isSymbolicLinkKey]),
-              attrs.isSymbolicLink != true, let modified = attrs.contentModificationDate else {
-            titles.removeAll()
-            indexModified = nil
+    private func enumerateSessionLogs(
+        in directory: URL,
+        root: CodexRoot,
+        cutoff: Date,
+        depth: Int,
+        maxDepth: Int,
+        into recent: inout [CodexLogFile],
+        incomplete: inout Bool
+    ) {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            if depth == 0 { incomplete = true }
             return
         }
-        guard indexModified != modified, let file = try? FileHandle(forReadingFrom: url) else { return }
+        for url in entries {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.isSymbolicLink != true else { continue }
+            if values.isDirectory == true {
+                if depth < maxDepth {
+                    enumerateSessionLogs(in: url, root: root, cutoff: cutoff, depth: depth + 1, maxDepth: maxDepth,
+                                         into: &recent, incomplete: &incomplete)
+                }
+                continue
+            }
+            guard values.isRegularFile == true, url.pathExtension == "jsonl",
+                  let modified = values.contentModificationDate, modified >= cutoff,
+                  let size = values.fileSize else { continue }
+            recent.append(CodexLogFile(url: url, root: root, modified: modified, size: size,
+                                       identifier: values.fileResourceIdentifier as? AnyHashable))
+        }
+    }
+
+    private func refreshTitles(for rootURL: URL) {
+        let url = rootURL.appendingPathComponent("session_index.jsonl")
+        guard let attrs = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isSymbolicLinkKey]),
+              attrs.isSymbolicLink != true, let modified = attrs.contentModificationDate else {
+            titleCaches.removeValue(forKey: rootURL)
+            return
+        }
+        if titleCaches[rootURL]?.modified == modified { return }
+        guard let file = try? FileHandle(forReadingFrom: url) else { return }
         defer { try? file.close() }
         do {
             let size = try file.seekToEnd()
             try file.seek(toOffset: size > 1_048_576 ? size - 1_048_576 : 0)
             let data = try file.read(upToCount: 1_048_576) ?? Data()
-            titles.removeAll()
+            var titles: [String: String] = [:]
             for line in data.split(separator: 10) {
                 guard let item = try? JSONSerialization.jsonObject(with: line) as? JSONObject,
                       let id = item["id"] as? String, let name = item["thread_name"] as? String,
                       let title = Rollout.title(name) else { continue }
                 titles[id] = title
             }
-            indexModified = modified
+            titleCaches[rootURL] = (modified, titles)
         } catch { /* Fallback to the rollout title. */ }
     }
 }
@@ -104,6 +344,7 @@ private typealias JSONObject = [String: Any]
 
 private struct CodexLogFile {
     let url: URL
+    let root: CodexRoot
     let modified: Date
     let size: Int
     let identifier: AnyHashable?
@@ -128,6 +369,10 @@ private final class Rollout {
     private(set) var id = ""
     private(set) var internalThread = false
     private(set) var samples: [UsageSample] = []
+    private var originator = ""
+    var isOrcaOriginator: Bool {
+        originator.lowercased().contains("orca")
+    }
     private var title: String?
     private var folder: String?
     private var model = ""
@@ -241,6 +486,7 @@ private final class Rollout {
                 ["subagent", "guardian_review"].contains(payload["thread_source"] as? String ?? "")
             id = payload["id"] as? String ?? payload["session_id"] as? String ?? ""
             folder = payload["cwd"] as? String
+            originator = payload["originator"] as? String ?? originator
             return
         }
         if type == "turn_context" {
@@ -574,7 +820,7 @@ private final class Rollout {
         return short.isEmpty ? nil : String(short.prefix(72))
     }
 
-    func run(named name: String?, now: Date) -> AgentRun? {
+    func run(named name: String?, client: String = "", now: Date) -> AgentRun? {
         guard !id.isEmpty, let updated, let started else { return nil }
         let location = folder.flatMap { $0.hasPrefix("/") ? $0 : nil }
 
@@ -587,7 +833,7 @@ private final class Rollout {
                             status: .completed, detail: finished.detail,
                             started: min(started, finished.updated), updated: finished.updated,
                             model: model, folder: location, inferred: false,
-                            summary: finished.summary)
+                            summary: finished.summary, client: client)
         }
 
         // Under Guardian auto_review, fast auto-approvals finish in ~3-8s.
@@ -601,7 +847,7 @@ private final class Rollout {
                                 status: .waiting, detail: esc.detail,
                                 started: min(started, esc.time), updated: esc.time,
                                 model: model, folder: location, inferred: true,
-                                summary: esc.prompt)
+                                summary: esc.prompt, client: client)
             }
         }
 
@@ -613,6 +859,7 @@ private final class Rollout {
                         status: resolvedStatus, detail: stale ? "长时间没有新记录，状态待确认" : detail,
                         started: min(started, updated), updated: updated, model: model, folder: location,
                         inferred: stale || inferred,
-                        summary: (resolvedStatus == .completed || resolvedStatus == .waiting) ? summary : "")
+                        summary: (resolvedStatus == .completed || resolvedStatus == .waiting) ? summary : "",
+                        client: client)
     }
 }

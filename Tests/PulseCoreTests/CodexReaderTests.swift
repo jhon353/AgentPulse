@@ -328,4 +328,151 @@ final class CodexReaderTests: XCTestCase {
         XCTAssertEqual(explicit.detail, "等待你审批命令")
         XCTAssertEqual(explicit.summary, "git push origin main")
     }
+
+    func testDiscoverOrcaRuntimeMultiAccountAndCustomRootsWithValidation() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let primary = home.appendingPathComponent(".codex", isDirectory: true)
+        let orcaRuntime = home.appendingPathComponent("Library/Application Support/orca/codex-runtime-home/home", isDirectory: true)
+        let orcaAccount = home.appendingPathComponent("Library/Application Support/orca/codex-accounts/acc-1/home", isDirectory: true)
+        let orcaGuest = home.appendingPathComponent(".local/share/orca/codex-accounts/guest-1/home", isDirectory: true)
+        let custom = home.appendingPathComponent("custom-codex-home", isDirectory: true)
+        let invalid = home.appendingPathComponent("Documents", isDirectory: true)
+
+        for dir in [primary, orcaRuntime, orcaAccount, orcaGuest, custom] {
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent("sessions", isDirectory: true), withIntermediateDirectories: true)
+        }
+        try FileManager.default.createDirectory(at: invalid, withIntermediateDirectories: true)
+
+        // normalizeRoot validates both CODEX_HOME and direct sessions/ selection, rejecting unrelated folders.
+        XCTAssertEqual(CodexDiscovery.normalizeRoot(custom), custom.standardizedFileURL)
+        XCTAssertEqual(CodexDiscovery.normalizeRoot(custom.appendingPathComponent("sessions", isDirectory: true)), custom.standardizedFileURL)
+        XCTAssertNil(CodexDiscovery.normalizeRoot(invalid))
+
+        let roots = CodexDiscovery.discoverRoots(home: home, extraRoots: [custom, custom.appendingPathComponent("sessions"), orcaRuntime])
+        XCTAssertEqual(roots.count, 5)
+        XCTAssertTrue(roots.contains(where: { $0.isPrimary && !$0.isOrca && !$0.isCustom }))
+        XCTAssertEqual(roots.filter(\.isOrca).count, 3)
+        XCTAssertEqual(roots.filter(\.isCustom).count, 1)
+    }
+
+    func testOrcaDualSignalAttributionAndPerRootTitlesAndQuotaIsolation() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let reset = Int(now.addingTimeInterval(3 * 3600).timeIntervalSince1970)
+        let iso = ISO8601DateFormatter()
+
+        func line(_ type: String, ago: TimeInterval, _ payload: [String: Any]) throws -> String {
+            let obj: [String: Any] = ["timestamp": iso.string(from: now.addingTimeInterval(-ago)), "type": type, "payload": payload]
+            return String(decoding: try JSONSerialization.data(withJSONObject: obj), as: UTF8.self) + "\n"
+        }
+
+        let primary = home.appendingPathComponent(".codex", isDirectory: true)
+        let orcaAccount = home.appendingPathComponent("Library/Application Support/orca/codex-accounts/acc-2/home", isDirectory: true)
+        let primarySessions = primary.appendingPathComponent("sessions/2026/12/22", isDirectory: true)
+        let orcaSessions = orcaAccount.appendingPathComponent("sessions/2026/12/22", isDirectory: true)
+        try FileManager.default.createDirectory(at: primarySessions, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: orcaSessions, withIntermediateDirectories: true)
+
+        // Separate session_index.jsonl files for each root.
+        try #"{"id":"sys-orca","thread_name":"默认账号 Orca 任务"}"#.appending("\n")
+            .write(to: primary.appendingPathComponent("session_index.jsonl"), atomically: true, encoding: .utf8)
+        try #"{"id":"sub-orca","thread_name":"子账号 Orca 任务"}"#.appending("\n")
+            .write(to: orcaAccount.appendingPathComponent("session_index.jsonl"), atomically: true, encoding: .utf8)
+
+        // 1. Default ~/.codex session launched from Orca (originator == "orca_desktop") + primary quota sample (20% used).
+        let sysOrcaLog = try [
+            line("session_meta", ago: 30, ["id": "sys-orca", "cwd": "/tmp/app-a", "originator": "orca_desktop"]),
+            line("event_msg", ago: 25, ["type": "task_started"]),
+            line("event_msg", ago: 10, ["type": "token_count", "rate_limits": [
+                "limit_id": "codex",
+                "primary": ["window_minutes": 300, "used_percent": 20.0, "resets_at": reset]
+            ]])
+        ].joined()
+        try sysOrcaLog.write(to: primarySessions.appendingPathComponent("sys-orca.jsonl"), atomically: true, encoding: .utf8)
+
+        // 2. Normal Codex Desktop session in ~/.codex.
+        let normalLog = try [
+            line("session_meta", ago: 40, ["id": "normal-codex", "cwd": "/tmp/app-b", "originator": "Codex Desktop"]),
+            line("event_msg", ago: 35, ["type": "task_started"]),
+            line("event_msg", ago: 20, ["type": "user_message", "message": "普通 Codex 任务"])
+        ].joined()
+        try normalLog.write(to: primarySessions.appendingPathComponent("normal.jsonl"), atomically: true, encoding: .utf8)
+
+        // 3. Extra Orca account session with a DIFFERENT account's quota sample (85% used).
+        let subOrcaLog = try [
+            line("session_meta", ago: 20, ["id": "sub-orca", "cwd": "/tmp/app-c"]),
+            line("event_msg", ago: 15, ["type": "task_started"]),
+            line("event_msg", ago: 5, ["type": "token_count", "rate_limits": [
+                "limit_id": "codex",
+                "primary": ["window_minutes": 300, "used_percent": 85.0, "resets_at": reset]
+            ]])
+        ].joined()
+        try subOrcaLog.write(to: orcaSessions.appendingPathComponent("sub-orca.jsonl"), atomically: true, encoding: .utf8)
+
+        let reader = CodexReader(home: home)
+        let snapshot = reader.read(now: now)
+
+        XCTAssertEqual(snapshot.runs.count, 3)
+        let byID = Dictionary(uniqueKeysWithValues: snapshot.runs.map { ($0.id, $0) })
+        XCTAssertEqual(byID["codex:sys-orca"]?.client, "Orca")
+        XCTAssertEqual(byID["codex:sys-orca"]?.title, "默认账号 Orca 任务")
+        XCTAssertEqual(byID["codex:sub-orca"]?.client, "Orca")
+        XCTAssertEqual(byID["codex:sub-orca"]?.title, "子账号 Orca 任务")
+        XCTAssertEqual(byID["codex:normal-codex"]?.client, "")
+
+        // Primary quota samples must NOT be polluted by the extra Orca account's 85% sample.
+        XCTAssertEqual(snapshot.samples.count, 1)
+        XCTAssertEqual(snapshot.samples.first?.used, 20.0)
+    }
+
+    func testPureOrcaFallbackUsesOnlySingleMostActiveExtraRootSamples() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let reset = Int(now.addingTimeInterval(3 * 3600).timeIntervalSince1970)
+        let iso = ISO8601DateFormatter()
+
+        func line(_ type: String, ago: TimeInterval, _ payload: [String: Any]) throws -> String {
+            let obj: [String: Any] = ["timestamp": iso.string(from: now.addingTimeInterval(-ago)), "type": type, "payload": payload]
+            return String(decoding: try JSONSerialization.data(withJSONObject: obj), as: UTF8.self) + "\n"
+        }
+
+        // Note: NO ~/.codex directory or auth.json exists at all.
+        let accOld = home.appendingPathComponent("Library/Application Support/orca/codex-accounts/acc-old/home/sessions", isDirectory: true)
+        let accNew = home.appendingPathComponent("Library/Application Support/orca/codex-accounts/acc-new/home/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: accOld, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: accNew, withIntermediateDirectories: true)
+
+        let oldLog = try [
+            line("session_meta", ago: 300, ["id": "old-run", "cwd": "/tmp/old"]),
+            line("event_msg", ago: 290, ["type": "task_started"]),
+            line("event_msg", ago: 280, ["type": "token_count", "rate_limits": [
+                "limit_id": "codex",
+                "primary": ["window_minutes": 300, "used_percent": 70.0, "resets_at": reset]
+            ]])
+        ].joined()
+        try oldLog.write(to: accOld.appendingPathComponent("old.jsonl"), atomically: true, encoding: .utf8)
+
+        let newLog = try [
+            line("session_meta", ago: 30, ["id": "new-run", "cwd": "/tmp/new"]),
+            line("event_msg", ago: 25, ["type": "task_started"]),
+            line("event_msg", ago: 10, ["type": "token_count", "rate_limits": [
+                "limit_id": "codex",
+                "primary": ["window_minutes": 300, "used_percent": 35.0, "resets_at": reset]
+            ]])
+        ].joined()
+        try newLog.write(to: accNew.appendingPathComponent("new.jsonl"), atomically: true, encoding: .utf8)
+
+        let reader = CodexReader(home: home)
+        let snapshot = reader.read(now: now)
+
+        XCTAssertEqual(snapshot.runs.count, 2)
+        XCTAssertTrue(snapshot.runs.allSatisfy { $0.client == "Orca" })
+        // Must pick ONLY the single most-recently-active account's samples (35%), never mix 70% + 35%.
+        XCTAssertEqual(snapshot.samples.count, 1)
+        XCTAssertEqual(snapshot.samples.first?.used, 35.0)
+    }
 }

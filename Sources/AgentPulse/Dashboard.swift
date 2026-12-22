@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import PulseCore
 
@@ -165,6 +166,9 @@ struct Panels: View {
                             if let note = monitor.notes[provider], !note.isEmpty {
                                 Text(note).foregroundStyle(Color.quiet)
                             }
+                            if provider == .codex {
+                                codexExtraDirsSection
+                            }
                         }
                     }
                     if provider == .codex { Divider() }
@@ -187,6 +191,85 @@ struct Panels: View {
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
+    }
+
+    private var codexExtraDirsSection: some View {
+        let orcaRoots = monitor.extraDetectedCodexRoots.filter(\.isOrca)
+        let otherAutoRoots = monitor.extraDetectedCodexRoots.filter { !$0.isOrca }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if !orcaRoots.isEmpty {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.jade).frame(width: 5.5, height: 5.5)
+                        Text("已自动识别 Orca（\(orcaRoots.count) 个目录）")
+                            .foregroundStyle(Color.jade)
+                    }
+                } else {
+                    Text("自动检测 ~/.codex 与 Orca 目录")
+                        .foregroundStyle(Color.quiet)
+                }
+                Spacer(minLength: 4)
+                Button("+ 添加目录") {
+                    pickCodexDirectory()
+                }
+                .controlSize(.small)
+            }
+            .padding(.top, 2)
+
+            ForEach(otherAutoRoots) { root in
+                HStack(spacing: 6) {
+                    Text("自动 · \(abbreviatedPath(root.url.path))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                }
+            }
+
+            ForEach(monitor.customCodexRoots, id: \.path) { url in
+                HStack(spacing: 6) {
+                    Text(abbreviatedPath(url.path))
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.ink.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(url.path)
+                    Spacer(minLength: 4)
+                    Button("移除") {
+                        monitor.removeCustomCodexRoot(url)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.quiet)
+                }
+            }
+
+            if let error = monitor.codexRootError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(Color.apricot)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func pickCodexDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.prompt = "添加目录"
+        panel.message = "选择包含 sessions 文件夹的 Codex 数据目录（如 Orca 或其他第三方客户端的 CODEX_HOME）"
+        if panel.runModal() == .OK, let url = panel.url {
+            monitor.addCustomCodexRoot(url)
+        }
+    }
+
+    private func abbreviatedPath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
 
     private var explanation: some View {

@@ -15,6 +15,8 @@ public struct CodexLogin: Equatable, Sendable {
         inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
     }
 
+    public var hasAuth: Bool { modified != nil }
+
     public var revision: String {
         "\(inode)-\(modified?.timeIntervalSince1970.bitPattern ?? 0)"
     }

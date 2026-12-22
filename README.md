@@ -1,6 +1,6 @@
 # Agent Pulse
 
-> 原生 macOS 顶部灵动刘海 + 桌面小组件 + 菜单栏，实时监控 **Codex** 与 **Antigravity** 的任务进度、待审批提醒与 5 小时/每周额度预测。
+> 原生 macOS 顶部灵动刘海 + 桌面小组件 + 菜单栏，实时监控 **Codex（含 Orca / 自定义目录）** 与 **Antigravity** 的任务进度、待审批提醒与 5 小时/每周额度预测。
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple)
 ![Swift 5.10+](https://img.shields.io/badge/Swift-5.10%2B-F05138?logo=swift&logoColor=white)
@@ -37,7 +37,7 @@
 ## 核心功能
 
 - **多形态常驻视图**：MacBook 顶部灵动刘海、悬浮迷你胶囊（`⌘1`）、独立置顶桌面小组件（`⌘2`）、完整双栏工作台（`⌘3`），以及菜单栏实时状态（左键弹小组件，右键快捷设置）。
-- **毫秒级本地任务感知**：基于 macOS `FSEvents` 实时监听本机 Codex 与 Antigravity 会话日志（30 秒周期兜底），自动区分 **进行中 / 待确认 / 已完成 / 已中断**。
+- **毫秒级本地任务感知（含 Orca 与自定义目录）**：基于 macOS `FSEvents` 实时监听本机 Codex（自动发现 `~/.codex`、Orca 运行时与多账号目录、`$CODEX_HOME`，并支持在设置中手动添加自定义 Codex 目录）与 Antigravity 会话日志，自动区分 **进行中 / 待确认 / 已完成 / 已中断**，并标注来源客户端（如 `Orca`）。
 - **待审批 & 完成即时提醒**：当 Agent 等待你审批命令或完成本轮回复时，顶部灵动岛立刻滑出提示卡并支持系统通知 + 声音提醒；点击卡片或通知可一键跳回对应会话处理，也支持单条 `✓` 或「全部忽略」快速消除提示。
 - **5 小时 / 每周额度预测与预警**：自动同步当前账号的剩余百分比和重置时间，按同一重置周期内的连续消费速度推算剩余可用时长；若预计在重置前耗尽，会提示预计提前耗尽的时长并建议切换轻量模型。
 - **内置演示模式（`⌘D`）**：首次打开即使本机没有正在运行的任务，也可按 `⌘D` 体验完整任务流转与模拟完成动效，不污染任何真实记录。
@@ -95,11 +95,12 @@
 
 **任务状态监听开箱即用**（只要你本机使用过 Codex 或 Antigravity，应用会自动读取本地会话记录）。如需自动同步 **5 小时 / 每周剩余额度百分比**，请确保满足对应 CLI 前置条件：
 
-### 1. Codex 额度同步
+### 1. Codex / Orca 会话与额度同步
 
-- 本机已安装并登录 [Codex CLI](https://developers.openai.com/codex/app-server/)、Codex Desktop 或 ChatGPT Desktop（应用会自动在常见路径查找 `codex` 可执行文件）。
-- 工作原理：启动、手动刷新（`⌘R`）或检测到 `~/.codex/auth.json` 变更时，应用会调用官方 `codex app-server --stdio` 的只读接口 `account/rateLimits/read` 获取当前登录账号的额度窗口，平时每 2 分钟同步一次。
-- 切换 Codex 账号时会自动清空旧读数，不同账号与套餐的预测历史按加盐哈希严格隔离。
+- **开箱自动识别 Orca 与多目录**：无需手动配置，自动扫描 `~/.codex`、`$CODEX_HOME` 以及 Orca 的 `~/Library/Application Support/orca/codex-runtime-home/home`、`codex-accounts/*/home` 与 `~/.local/share/orca/codex-accounts/*/home`；若使用其他自定义 `CODEX_HOME` 封装工具，可在「连接与提醒（`⌘,`）」中点击 **「+ 添加目录」** 补充监听。
+- **点击跳转**：Codex 官方桌面端任务支持一键直达对应会话；Orca 任务自动标记 `Orca` 标签并支持一键拉起切换到 Orca 窗口。
+- **额度同步**：本机已安装并登录 [Codex CLI](https://developers.openai.com/codex/app-server/)、Codex Desktop 或 ChatGPT Desktop 时，应用会自动调用官方 `codex app-server --stdio` 的只读接口 `account/rateLimits/read` 获取当前主账号的额度窗口（每 2 分钟同步一次）；若仅使用 Orca 独立目录而未登录 `~/.codex`，应用会以纯只读方式从当前最活跃扩展目录的会话日志估算额度，绝不触碰或争抢 Orca 进程锁。
+- 切换 Codex 账号时会自动清空旧读数，不同账号与套餐的预测历史按加盐哈希严格隔离，主账号与 Orca 扩展目录的额度样本严格隔离不混算。
 
 ### 2. Antigravity 额度同步
 
