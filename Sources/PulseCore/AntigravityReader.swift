@@ -19,10 +19,11 @@ public final class AntigravityReader {
         }
 
         // A closed WAL-mode database has no sidecar files. Avoid creating any.
-        // While the app is writing, use the open WAL to include committed updates.
+        // While the app is writing (WAL or rollback journal), use regular read-only mode.
         let hasWAL = files.fileExists(atPath: index.path + "-wal")
         let hasSHM = files.fileExists(atPath: index.path + "-shm")
-        let uri = index.absoluteString + (hasWAL && hasSHM ? "?mode=ro" : "?mode=ro&immutable=1")
+        let hasJournal = files.fileExists(atPath: index.path + "-journal")
+        let uri = index.absoluteString + ((hasWAL && hasSHM) || hasJournal ? "?mode=ro" : "?mode=ro&immutable=1")
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
@@ -210,18 +211,19 @@ public final class AntigravityReader {
     static func estimatedContextWindow(forModel model: String, observedTokens: Int) -> Int {
         let lower = model.lowercased()
         if lower.contains("gemini") {
-            return 1_000_000
+            return observedTokens > 512_000 ? 1_000_000 : 512_000
         }
         if lower.contains("claude") {
             if lower.contains("5-") || lower.contains("5.") || lower.contains("4-6") || lower.contains("4.6") || observedTokens > 200_000 {
-                return 1_000_000
+                return observedTokens > 512_000 ? 1_000_000 : 512_000
             }
             return 200_000
         }
         if lower.contains("gpt-") || lower.hasPrefix("o3") || lower.hasPrefix("o4") {
-            return observedTokens > 256_000 ? 1_000_000 : 256_000
+            if observedTokens > 512_000 { return 1_000_000 }
+            return observedTokens > 256_000 ? 512_000 : 256_000
         }
-        return 1_000_000
+        return observedTokens > 512_000 ? 1_000_000 : 512_000
     }
 
     private func latestTail(id: String) -> TailInfo? {
@@ -498,8 +500,9 @@ public final class AntigravityReader {
                age <= 600 {
                 return ResolvedState(status: .waiting, detail: waiting.detail, inferred: waiting.inferred, summary: waiting.summary)
             }
-            // Idle also covers abandoned turns. Require a matching terminal step.
-            guard count > 0, let last, last.step_index == count - 1 else { break }
+            // Idle also covers abandoned turns. Require a terminal step at or ahead of the DB count
+            // (transcript.jsonl often flushes before conversation_summaries.db catches up).
+            guard count > 0, let last, last.step_index >= count - 1 else { break }
             if last.status == "CANCELED" || last.status == "ERROR" || last.type == "ERROR_MESSAGE" {
                 return ResolvedState(status: .stopped, detail: "最后一步已中断", inferred: false, summary: "")
             }

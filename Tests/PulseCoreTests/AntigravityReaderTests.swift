@@ -180,19 +180,21 @@ final class AntigravityReaderTests: XCTestCase {
         let reader = AntigravityReader(home: home)
         execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0, step_count=3;")
 
-        // 1. Completed turn with input + cache_read + output -> ~75% of 1M Gemini context window.
+        // 1. Completed turn with input + cache_read + output -> 75% of Antigravity's 512K Gemini context window.
         try transcript([
             #"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"继续重构"}"#,
-            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":12000,"cache_read_tokens":735000,"output_tokens":3000,"content":"重构完成。"}"#
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":12000,"cache_read_tokens":369000,"output_tokens":3000,"content":"重构完成。"}"#
         ])
         let highRun = try XCTUnwrap(reader.read(now: now).runs.first)
         XCTAssertEqual(highRun.status, .completed)
         let highCtx = try XCTUnwrap(highRun.contextUsage)
-        XCTAssertEqual(highCtx.usedTokens, 750_000)
-        XCTAssertEqual(highCtx.maxTokens, 1_000_000)
+        XCTAssertEqual(highCtx.usedTokens, 384_000)
+        XCTAssertEqual(highCtx.maxTokens, 512_000)
         XCTAssertEqual(highCtx.roundedPercent, 75)
         XCTAssertTrue(highCtx.estimatedLimit)
         XCTAssertFalse(highCtx.recentlyCompacted)
+        XCTAssertEqual(AntigravityReader.estimatedContextWindow(forModel: "gemini-helium-high", observedTokens: 357_266), 512_000)
+        XCTAssertEqual(AntigravityReader.estimatedContextWindow(forModel: "gemini-4-neon-high", observedTokens: 600_000), 1_000_000)
 
         // 2. Trailing CHECKPOINT immediately marks session as recentlyCompacted.
         execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_COMPLETED', step_count=4;")
@@ -204,16 +206,16 @@ final class AntigravityReaderTests: XCTestCase {
         let compactedCtx = try XCTUnwrap(compactedRun.contextUsage)
         XCTAssertTrue(compactedCtx.recentlyCompacted)
 
-        // 3. Next turn after compaction reports low post-compact context (~3%).
+        // 3. Next turn after compaction reports low post-compact context (~6% of 512K).
         execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', step_count=5;")
         try transcript([
-            #"{"step_index":3,"type":"CHECKPOINT","status":"DONE","input_tokens":3000,"cache_read_tokens":740000,"output_tokens":4000,"content":"summary"}"#,
+            #"{"step_index":3,"type":"CHECKPOINT","status":"DONE","input_tokens":3000,"cache_read_tokens":369000,"output_tokens":4000,"content":"summary"}"#,
             #"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":29500,"cache_read_tokens":0,"output_tokens":500,"content":"继续。"}"#
         ])
         let postRun = try XCTUnwrap(reader.read(now: now).runs.first)
         let postCtx = try XCTUnwrap(postRun.contextUsage)
         XCTAssertEqual(postCtx.usedTokens, 30_000)
-        XCTAssertEqual(postCtx.roundedPercent, 3)
+        XCTAssertEqual(postCtx.roundedPercent, 6)
         XCTAssertFalse(postCtx.recentlyCompacted)
     }
 

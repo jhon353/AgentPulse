@@ -71,6 +71,45 @@ final class ForecastTests: XCTestCase {
         XCTAssertTrue(tracker.unread.isEmpty)
     }
 
+    func testCompletionWithSameUpdatedTimestampAndPostCompletionMetadataNudge() {
+        var tracker = CompletionTracker()
+        // 1. Running session whose transcript mtime already equals the final reply timestamp.
+        var run = AgentRun(id: "antigravity:shark", provider: .antigravity, title: "Install Sharkode Now",
+                           project: "Antigravity", status: .running, detail: "正在执行任务",
+                           started: now.addingTimeInterval(-10), updated: now.addingTimeInterval(-2))
+        _ = tracker.updateEvents([run], now: now)
+        XCTAssertTrue(tracker.unread.isEmpty)
+
+        // 2. DB flips RUNNING -> IDLE/completed with the exact same `updated` timestamp.
+        run.status = .completed
+        run.detail = "本轮已回复"
+        let finished = tracker.updateEvents([run], now: now)
+        XCTAssertEqual(finished.completed.map(\.id), ["antigravity:shark"])
+        XCTAssertEqual(tracker.unread, [run.completionKey])
+
+        // 3. DB flushes metadata 2 seconds later (`updated` bumps, same `started`): must NOT vanish from unread, must NOT re-alert.
+        run.updated = now
+        let nudged = tracker.updateEvents([run], now: now.addingTimeInterval(2))
+        XCTAssertTrue(nudged.completed.isEmpty)
+        XCTAssertEqual(tracker.unread, [run.completionKey])
+
+        // 4. After user acknowledges, another metadata nudge must stay acknowledged.
+        tracker.acknowledge([run])
+        XCTAssertTrue(tracker.unread.isEmpty)
+        run.updated = now.addingTimeInterval(1)
+        let postAck = tracker.updateEvents([run], now: now.addingTimeInterval(3))
+        XCTAssertTrue(postAck.completed.isEmpty)
+        XCTAssertTrue(tracker.unread.isEmpty)
+
+        // 5. Brief flicker completed -> unknown -> completed on an already-announced turn must not re-alert.
+        run.status = .unknown
+        _ = tracker.updateEvents([run], now: now.addingTimeInterval(4))
+        run.status = .completed
+        let flickered = tracker.updateEvents([run], now: now.addingTimeInterval(5))
+        XCTAssertTrue(flickered.completed.isEmpty)
+        XCTAssertTrue(tracker.unread.isEmpty)
+    }
+
     func testWaitingEventsAndSummaryExcerpt() {
         var tracker = CompletionTracker()
         var run = AgentRun(id: "w1", provider: .codex, title: "任务", project: "demo", status: .waiting,

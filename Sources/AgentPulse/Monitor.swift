@@ -271,7 +271,7 @@ final class Monitor: ObservableObject {
               let usage = run.contextUsage,
               !usage.recentlyCompacted,
               usage.maxTokens > 0 else { return false }
-        return usage.usedPercent >= Double(compactThreshold)
+        return usage.roundedPercent >= compactThreshold
     }
 
     func triggerCompaction(for run: AgentRun, afterJump: (() -> Void)? = nil) {
@@ -863,13 +863,13 @@ private enum Example {
             ], samples: history(.codex, 52, 36, 20, 15)),
             .antigravity: SourceSnapshot(runs: [
                 run("3", .antigravity, "优化首页卡片的展开动效", "lumen-web", "正在预览效果", 736,
-                    context: ContextUsage(usedTokens: 318_000, maxTokens: 1_000_000, estimatedLimit: true)),
+                    context: ContextUsage(usedTokens: 163_000, maxTokens: 512_000, estimatedLimit: true)),
                 run("6", .antigravity, "更新组件库使用文档", "design-kit", "", 1320, done: true,
                     summary: "补齐了 Button、Modal 和 Toast 的交互示例与暗色模式说明。",
-                    context: ContextUsage(usedTokens: 280_000, maxTokens: 1_000_000, estimatedLimit: true)),
+                    context: ContextUsage(usedTokens: 143_000, maxTokens: 512_000, estimatedLimit: true)),
                 run("4", .antigravity, "整理深色模式配色方案", "design-kit", "", 123, done: true,
                     summary: "统一了 6 组表面层级与边框透明度，对比度均已满足 AA 标准。",
-                    context: ContextUsage(usedTokens: 760_000, maxTokens: 1_000_000, estimatedLimit: true))
+                    context: ContextUsage(usedTokens: 390_000, maxTokens: 512_000, estimatedLimit: true))
             ], samples: history(.antigravity, 72, 29, 9, 13))
         ]
     }

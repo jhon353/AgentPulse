@@ -167,6 +167,7 @@ public struct CompletionTracker {
     public private(set) var unread = Set<String>()
     public private(set) var dismissedWaiting = Set<String>()
     private var notifiedWaiting = Set<String>()
+    private var announcedCompletions = Set<String>()
     public init() {}
 
     public mutating func update(_ runs: [AgentRun], now: Date) -> [AgentRun] {
@@ -176,16 +177,59 @@ public struct CompletionTracker {
     public mutating func updateEvents(_ runs: [AgentRun], now: Date) -> (completed: [AgentRun], waiting: [AgentRun]) {
         let previous = prior
         prior = Dictionary(runs.map { ($0.id, $0) }, uniquingKeysWith: { $0.updated >= $1.updated ? $0 : $1 })
-        unread.formIntersection(runs.filter { $0.status == .completed }.map(\.completionKey))
+
+        // Carry forward unread / announced keys when a completed turn's `updated`
+        // timestamp nudges forward (e.g. DB summary/metadata flush 1-2s after reply).
+        if let previous {
+            for run in runs where run.status == .completed {
+                guard let old = previous[run.id],
+                      old.status == .completed,
+                      old.started == run.started,
+                      old.completionKey != run.completionKey else { continue }
+                if unread.remove(old.completionKey) != nil {
+                    unread.insert(run.completionKey)
+                }
+                if announcedCompletions.remove(old.completionKey) != nil {
+                    announcedCompletions.insert(run.completionKey)
+                }
+            }
+        }
+
+        let currentCompletedKeys = Set(runs.filter { $0.status == .completed }.map(\.completionKey))
+        unread.formIntersection(currentCompletedKeys)
         let currentWaitingKeys = Set(runs.filter { $0.status == .waiting }.map(\.waitingKey))
         notifiedWaiting.formIntersection(currentWaitingKeys)
         dismissedWaiting.formIntersection(currentWaitingKeys)
-        guard let previous else { return ([], []) }
+
+        guard let previous else {
+            announcedCompletions = currentCompletedKeys
+            return ([], [])
+        }
+        let liveIDs = Set(runs.map(\.id))
+        announcedCompletions = announcedCompletions.filter { key in
+            guard let sep = key.lastIndex(of: "@") else { return false }
+            return liveIDs.contains(String(key[..<sep]))
+        }
 
         let completed = runs.filter { run in
-            guard run.status == .completed, now.timeIntervalSince(run.updated) < 90,
-                  run.updated > (previous[run.id]?.updated ?? .distantPast) else { return false }
-            if let old = previous[run.id], old.status == .completed && old.started == run.started { return false }
+            guard run.status == .completed else { return false }
+            let old = previous[run.id]
+            let transitionedFromActive = old.map { $0.status == .running || $0.status == .waiting } ?? false
+            let maxAge: TimeInterval = transitionedFromActive ? 300 : 90
+            guard now.timeIntervalSince(run.updated) < maxAge else { return false }
+
+            if let old {
+                if old.status == .completed {
+                    guard old.started != run.started, run.updated > old.updated else { return false }
+                } else if transitionedFromActive {
+                    // Transcript mtime often flushes before DB status flips RUNNING -> IDLE,
+                    // leaving `updated` equal (or sub-second truncated) across the transition.
+                    guard run.updated >= old.updated.addingTimeInterval(-1) else { return false }
+                } else {
+                    guard run.updated >= old.updated else { return false }
+                }
+            }
+            guard announcedCompletions.insert(run.completionKey).inserted else { return false }
             return unread.insert(run.completionKey).inserted
         }
         let waiting = runs.filter { run in
