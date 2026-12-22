@@ -84,7 +84,7 @@ public final class AntigravityReader {
             )
             let folder = Self.localWorkspace(text(2))
             let title = text(1).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            let model = last?.model ?? previous?.model ?? ""
+            let model = last?.model ?? previous?.model ?? tail?.contextModel ?? ""
             runs.append(AgentRun(
                 id: "antigravity:\(id)", provider: .antigravity,
                 title: title.isEmpty ? "Antigravity 会话" : title,
@@ -92,7 +92,7 @@ public final class AntigravityReader {
                 status: state.status, detail: state.detail,
                 started: start.timeIntervalSince1970 > 0 && start <= effectiveDate ? start : effectiveDate,
                 updated: effectiveDate, model: model, folder: folder?.path, inferred: state.inferred,
-                summary: state.summary
+                summary: state.summary, contextUsage: tail?.contextUsage
             ))
         }
         guard result == SQLITE_DONE else {
@@ -194,12 +194,34 @@ public final class AntigravityReader {
         let model: String?
         let content: String?
         let tool_calls: [Tool]?
+        let input_tokens: Int?
+        let cache_read_tokens: Int?
+        let output_tokens: Int?
     }
 
     private struct TailInfo {
         let modified: Date
         let size: Int
         let steps: [Step]
+        let contextUsage: ContextUsage?
+        let contextModel: String?
+    }
+
+    static func estimatedContextWindow(forModel model: String, observedTokens: Int) -> Int {
+        let lower = model.lowercased()
+        if lower.contains("gemini") {
+            return 1_000_000
+        }
+        if lower.contains("claude") {
+            if lower.contains("5-") || lower.contains("5.") || lower.contains("4-6") || lower.contains("4.6") || observedTokens > 200_000 {
+                return 1_000_000
+            }
+            return 200_000
+        }
+        if lower.contains("gpt-") || lower.hasPrefix("o3") || lower.hasPrefix("o4") {
+            return observedTokens > 256_000 ? 1_000_000 : 256_000
+        }
+        return 1_000_000
     }
 
     private func latestTail(id: String) -> TailInfo? {
@@ -223,7 +245,7 @@ public final class AntigravityReader {
         let start = (newline ?? -1) + 1
         let decoder = JSONDecoder()
         guard let lastStep = try? decoder.decode(Step.self, from: slice[start...]) else {
-            let empty = TailInfo(modified: modified, size: size, steps: [])
+            let empty = TailInfo(modified: modified, size: size, steps: [], contextUsage: nil, contextModel: nil)
             cachedTails[id] = empty
             return empty
         }
@@ -242,7 +264,63 @@ public final class AntigravityReader {
             }
         }
         steps.append(lastStep)
-        let info = TailInfo(modified: modified, size: size, steps: steps)
+
+        // Walk backwards across recent lines in the already-loaded tail buffer (max 24 lines)
+        // to find the latest context token measurement or compaction CHECKPOINT.
+        var contextUsage: ContextUsage?
+        var contextModel: String?
+        var cursor = slice.endIndex
+        var scanned = 0
+        while cursor > slice.startIndex && scanned < 24 {
+            let remaining = slice[..<cursor]
+            guard let lineEnd = remaining.lastIndex(where: { $0 != 10 && $0 != 13 }) else { break }
+            let trimmed = remaining[...lineEnd]
+            let prevNL = trimmed.lastIndex(of: 10)
+            if offset > 0 && prevNL == nil { break }
+            let lineStart = prevNL.map { $0 + 1 } ?? trimmed.startIndex
+            let lineData = trimmed[lineStart...]
+            cursor = prevNL ?? slice.startIndex
+            scanned += 1
+
+            let decoded: Step?
+            if scanned == 1 {
+                decoded = lastStep
+            } else if scanned == 2 && steps.count == 2 {
+                decoded = steps[0]
+            } else {
+                decoded = try? decoder.decode(Step.self, from: lineData)
+            }
+            guard let step = decoded else { continue }
+            if step.type == "CHECKPOINT" {
+                let summaryTokens = max(0, step.output_tokens ?? 0)
+                let limitTokens = Self.estimatedContextWindow(forModel: contextModel ?? step.model ?? "", observedTokens: summaryTokens)
+                contextUsage = ContextUsage(
+                    usedTokens: summaryTokens,
+                    maxTokens: limitTokens,
+                    estimatedLimit: true,
+                    recentlyCompacted: true
+                )
+                break
+            }
+            let inTok = step.input_tokens ?? 0
+            let cacheTok = step.cache_read_tokens ?? 0
+            let outTok = step.output_tokens ?? 0
+            let totalTok = inTok + cacheTok + outTok
+            if totalTok > 0 && (step.type == "PLANNER_RESPONSE" || step.model != nil) {
+                let m = step.model ?? ""
+                contextModel = m.isEmpty ? nil : m
+                let limitTokens = Self.estimatedContextWindow(forModel: m, observedTokens: totalTok)
+                contextUsage = ContextUsage(
+                    usedTokens: totalTok,
+                    maxTokens: limitTokens,
+                    estimatedLimit: true,
+                    recentlyCompacted: false
+                )
+                break
+            }
+        }
+
+        let info = TailInfo(modified: modified, size: size, steps: steps, contextUsage: contextUsage, contextModel: contextModel)
         cachedTails[id] = info
         return info
     }

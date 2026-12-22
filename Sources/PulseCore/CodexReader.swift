@@ -382,6 +382,9 @@ private final class Rollout {
     private var detail = "等待活动记录"
     private var summary = ""
     private var inferred = false
+    private var lastContextTokens = 0
+    private var contextWindowLimit = 0
+    private var recentlyCompacted = false
 
     private var approvalPolicy = ""
     private var approvalsReviewer = ""
@@ -478,7 +481,12 @@ private final class Rollout {
 
     private func consume(_ data: Data) {
         guard let row = try? JSONSerialization.jsonObject(with: data) as? JSONObject,
-              let payload = row["payload"] as? JSONObject, let type = row["type"] as? String else { return }
+              let type = row["type"] as? String else { return }
+        if type == "compacted" {
+            recentlyCompacted = true
+            return
+        }
+        guard let payload = row["payload"] as? JSONObject else { return }
         if type == "session_meta" {
             // Spawned agents and approval reviews contain copies of the parent's turns.
             internalThread = (payload["source"] as? JSONObject)?["subagent"] != nil ||
@@ -487,6 +495,9 @@ private final class Rollout {
             id = payload["id"] as? String ?? payload["session_id"] as? String ?? ""
             folder = payload["cwd"] as? String
             originator = payload["originator"] as? String ?? originator
+            if let win = (payload["context_window"] as? NSNumber)?.intValue, win > 0 {
+                contextWindowLimit = win
+            }
             return
         }
         if type == "turn_context" {
@@ -663,11 +674,43 @@ private final class Rollout {
                                     "McpToolCall": "正在处理工具结果"]
                 set(.running, descriptions[kind] ?? "正在处理请求", time)
             }
+        case "context_compacted", "thread_compacted":
+            recentlyCompacted = true
         case "token_count":
             if status == .running { updated = time }
             if let limits = payload["rate_limits"] as? JSONObject { record(limits, at: time) }
+            if let info = payload["info"] as? JSONObject { recordContext(info) }
         default: break
         }
+    }
+
+    private func recordContext(_ info: JSONObject) {
+        if let win = (info["model_context_window"] as? NSNumber)?.intValue, win > 0 {
+            contextWindowLimit = win
+        }
+        if let last = info["last_token_usage"] as? JSONObject {
+            let total = (last["total_tokens"] as? NSNumber)?.intValue ?? 0
+            let input = (last["input_tokens"] as? NSNumber)?.intValue ?? 0
+            let output = (last["output_tokens"] as? NSNumber)?.intValue ?? 0
+            let used = total > 0 ? total : (input + output)
+            if used > 0 {
+                lastContextTokens = used
+                recentlyCompacted = false
+            }
+        }
+    }
+
+    private var currentContextUsage: ContextUsage? {
+        guard lastContextTokens > 0 || recentlyCompacted else { return nil }
+        if contextWindowLimit > 0 {
+            return ContextUsage(
+                usedTokens: lastContextTokens,
+                maxTokens: contextWindowLimit,
+                estimatedLimit: false,
+                recentlyCompacted: recentlyCompacted
+            )
+        }
+        return nil
     }
 
     private func record(_ limits: JSONObject, at date: Date) {
@@ -824,6 +867,8 @@ private final class Rollout {
         guard !id.isEmpty, let updated, let started else { return nil }
         let location = folder.flatMap { $0.hasPrefix("/") ? $0 : nil }
 
+        let context = currentContextUsage
+
         // If a turn completed while explicitly awaiting confirmation for a recent async question,
         // surface .waiting for 10 minutes and gracefully fall back to .completed afterwards.
         if let asyncInput = pendingAsyncInput, let finished = completedAfterPendingInput,
@@ -833,7 +878,7 @@ private final class Rollout {
                             status: .completed, detail: finished.detail,
                             started: min(started, finished.updated), updated: finished.updated,
                             model: model, folder: location, inferred: false,
-                            summary: finished.summary, client: client)
+                            summary: finished.summary, client: client, contextUsage: context)
         }
 
         // Under Guardian auto_review, fast auto-approvals finish in ~3-8s.
@@ -847,7 +892,7 @@ private final class Rollout {
                                 status: .waiting, detail: esc.detail,
                                 started: min(started, esc.time), updated: esc.time,
                                 model: model, folder: location, inferred: true,
-                                summary: esc.prompt, client: client)
+                                summary: esc.prompt, client: client, contextUsage: context)
             }
         }
 
@@ -860,6 +905,6 @@ private final class Rollout {
                         started: min(started, updated), updated: updated, model: model, folder: location,
                         inferred: stale || inferred,
                         summary: (resolvedStatus == .completed || resolvedStatus == .waiting) ? summary : "",
-                        client: client)
+                        client: client, contextUsage: context)
     }
 }

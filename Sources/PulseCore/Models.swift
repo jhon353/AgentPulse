@@ -9,6 +9,35 @@ public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: "Antigravity"
         }
     }
+    public var compactCommand: String {
+        switch self {
+        case .codex: "/compact"
+        case .antigravity: "/compact"
+        }
+    }
+}
+
+public struct ContextUsage: Codable, Sendable, Equatable {
+    public let usedTokens: Int
+    public let maxTokens: Int
+    public let estimatedLimit: Bool
+    public let recentlyCompacted: Bool
+
+    public init(usedTokens: Int, maxTokens: Int, estimatedLimit: Bool = false, recentlyCompacted: Bool = false) {
+        self.usedTokens = max(0, usedTokens)
+        self.maxTokens = max(0, maxTokens)
+        self.estimatedLimit = estimatedLimit
+        self.recentlyCompacted = recentlyCompacted
+    }
+
+    public var usedPercent: Double {
+        guard maxTokens > 0 else { return 0 }
+        return min(max(Double(usedTokens) / Double(maxTokens) * 100.0, 0), 100)
+    }
+
+    public var roundedPercent: Int {
+        Int(usedPercent.rounded())
+    }
 }
 
 public enum RunStatus: String, Codable, CaseIterable, Sendable {
@@ -29,7 +58,8 @@ public struct AgentRun: Identifiable, Codable, Sendable, Equatable {
     public var inferred: Bool
     public var summary: String
     public var client: String
-    public init(id: String, provider: Provider, title: String, project: String, status: RunStatus, detail: String, started: Date, updated: Date, model: String = "", folder: String? = nil, inferred: Bool = false, summary: String = "", client: String = "") {
+    public var contextUsage: ContextUsage?
+    public init(id: String, provider: Provider, title: String, project: String, status: RunStatus, detail: String, started: Date, updated: Date, model: String = "", folder: String? = nil, inferred: Bool = false, summary: String = "", client: String = "", contextUsage: ContextUsage? = nil) {
         self.id = id
         self.provider = provider
         self.title = title
@@ -43,6 +73,7 @@ public struct AgentRun: Identifiable, Codable, Sendable, Equatable {
         self.inferred = inferred
         self.summary = summary
         self.client = client
+        self.contextUsage = contextUsage
     }
 
     public var previewText: String {

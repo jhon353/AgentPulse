@@ -282,32 +282,63 @@ private struct TaskCard: View {
                         }.buttonStyle(Press()).help("已处理，忽略此待确认提示")
                     }.fixedSize()
                 } else if unread {
-                    HStack(spacing: 7) {
-                        Text(ClockText.ago(run.updated, now: monitor.now)).font(.round(12)).foregroundStyle(Color.quiet)
-                        Button {
-                            monitor.openSession(for: run)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("前往").font(.round(11.5, .semibold))
-                                Image(systemName: "arrow.up.forward").font(.system(size: 9, weight: .bold))
+                    let showCompact = monitor.needsCompaction(run)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(ClockText.ago(run.updated, now: monitor.now)).font(.round(12)).foregroundStyle(Color.quiet)
+                            Button {
+                                monitor.openSession(for: run)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("前往").font(.round(11.5, .semibold))
+                                    Image(systemName: "arrow.up.forward").font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(.white)
+                                .frame(width: showCompact ? 62 : nil, height: 25)
+                                .padding(.horizontal, showCompact ? 0 : 10)
+                                .background(Color.jade, in: Capsule())
+                            }.buttonStyle(Press()).help(run.provider == .codex ? "打开 Codex 会话并标记已处理" : "切换到 Antigravity 并标记已处理")
+                            Button {
+                                monitor.acknowledge([run])
+                            } label: {
+                                Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(Color.jade)
+                                    .frame(width: 25, height: 25)
+                                    .background(Color.jade.opacity(0.12), in: Circle())
+                            }.buttonStyle(Press()).help("仅标记已处理")
+                        }.fixedSize()
+                        if showCompact, let usage = run.contextUsage {
+                            ContextCompactBadge(
+                                run: run,
+                                usage: usage,
+                                threshold: monitor.compactThreshold,
+                                copied: monitor.lastCompactedRunID == run.id,
+                                dark: false,
+                                height: 23,
+                                targetWidth: 93
+                            ) {
+                                monitor.triggerCompaction(for: run)
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10).frame(height: 25)
-                            .background(Color.jade, in: Capsule())
-                        }.buttonStyle(Press()).help(run.provider == .codex ? "打开 Codex 会话并标记已处理" : "切换到 Antigravity 并标记已处理")
-                        Button {
-                            monitor.acknowledge([run])
-                        } label: {
-                            Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(Color.jade)
-                                .frame(width: 25, height: 25)
-                                .background(Color.jade.opacity(0.12), in: Circle())
-                        }.buttonStyle(Press()).help("仅标记已处理")
+                        }
                     }.fixedSize()
                 } else {
-                    HStack(spacing: 7) {
-                        Text(ClockText.ago(run.updated, now: monitor.now)).font(.round(12)).foregroundStyle(Color.quiet)
-                        jumpButton
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 7) {
+                            Text(ClockText.ago(run.updated, now: monitor.now)).font(.round(12)).foregroundStyle(Color.quiet)
+                            jumpButton
+                        }
+                        if monitor.needsCompaction(run), let usage = run.contextUsage {
+                            ContextCompactBadge(
+                                run: run,
+                                usage: usage,
+                                threshold: monitor.compactThreshold,
+                                copied: monitor.lastCompactedRunID == run.id,
+                                dark: false,
+                                height: 23
+                            ) {
+                                monitor.triggerCompaction(for: run)
+                            }
+                        }
                     }.fixedSize()
                 }
             }.padding(.horizontal, 16).padding(.vertical, running ? 17 : 13)
@@ -321,6 +352,7 @@ private struct TaskCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if !run.model.isEmpty { Text("模型  \(run.model)").textSelection(.enabled) }
+                    if let ctxText = run.contextDetailText { Text("上下文  \(ctxText)") }
                     Text("开始  \(ClockText.stamp(run.started))     最近活动  \(ClockText.stamp(run.updated))")
                     HStack(spacing: 14) {
                         Button {

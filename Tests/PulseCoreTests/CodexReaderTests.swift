@@ -475,4 +475,46 @@ final class CodexReaderTests: XCTestCase {
         XCTAssertEqual(snapshot.samples.count, 1)
         XCTAssertEqual(snapshot.samples.first?.used, 35.0)
     }
+
+    func testExtractsContextUsageFromLastTokenUsageAndResetsOnCompaction() throws {
+        let reader = CodexReader(home: home)
+        let tc1 = try row("token_count", ago: 20, [
+            "info": [
+                "model_context_window": 258400,
+                "total_token_usage": ["input_tokens": 900000, "output_tokens": 50000, "total_tokens": 950000],
+                "last_token_usage": ["input_tokens": 198000, "cached_input_tokens": 190000, "output_tokens": 920, "total_tokens": 198920]
+            ]
+        ])
+        let done = try row("task_complete", ago: 15, ["last_agent_message": "已完成重构并验证通过。"])
+        try Data((header + row("task_started", ago: 30) + tc1 + done).utf8).write(to: log)
+
+        let run1 = try XCTUnwrap(reader.read(now: now).runs.first)
+        XCTAssertEqual(run1.status, .completed)
+        let ctx1 = try XCTUnwrap(run1.contextUsage)
+        XCTAssertEqual(ctx1.usedTokens, 198920)
+        XCTAssertEqual(ctx1.maxTokens, 258400)
+        XCTAssertEqual(ctx1.roundedPercent, 77)
+        XCTAssertFalse(ctx1.estimatedLimit)
+        XCTAssertFalse(ctx1.recentlyCompacted)
+
+        // Compaction event immediately marks session as recentlyCompacted even before next turn.
+        try append(#"{"timestamp":"2026-12-22T02:00:00Z","type":"compacted","payload":{"message":"compacted"}}"# + "\n")
+        let run2 = try XCTUnwrap(reader.read(now: now).runs.first)
+        XCTAssertTrue(run2.contextUsage?.recentlyCompacted == true)
+
+        // Post-compaction turn clears recentlyCompacted and reports the much lower context usage (~10%).
+        let tc2 = try row("token_count", ago: 5, [
+            "info": [
+                "model_context_window": 258400,
+                "total_token_usage": ["input_tokens": 925000, "output_tokens": 51000, "total_tokens": 976000],
+                "last_token_usage": ["input_tokens": 25000, "cached_input_tokens": 20000, "output_tokens": 840, "total_tokens": 25840]
+            ]
+        ])
+        try append(tc2)
+        let run3 = try XCTUnwrap(reader.read(now: now).runs.first)
+        let ctx3 = try XCTUnwrap(run3.contextUsage)
+        XCTAssertEqual(ctx3.usedTokens, 25840)
+        XCTAssertEqual(ctx3.roundedPercent, 10)
+        XCTAssertFalse(ctx3.recentlyCompacted)
+    }
 }

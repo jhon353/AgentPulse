@@ -192,4 +192,242 @@ enum ClockText {
         if n > 0 && n < 1 { return "<1%" }
         return "\(Int(n.rounded()))%"
     }
+    static func tokens(_ count: Int) -> String {
+        if count >= 1_000_000 {
+            let m = Double(count) / 1_000_000
+            return abs(m - m.rounded()) < 0.05 ? "\(Int(m.rounded()))M" : String(format: "%.1fM", m)
+        }
+        if count >= 100_000 {
+            return "\(Int((Double(count) / 1000).rounded()))k"
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk", Double(count) / 1000)
+        }
+        return "\(count)"
+    }
+}
+
+struct ContextCompactBadge: View {
+    let run: AgentRun
+    let usage: ContextUsage
+    let threshold: Int
+    let copied: Bool
+    var dark: Bool = false
+    var height: CGFloat = 21
+    var targetWidth: CGFloat? = nil
+    var action: () -> Void
+
+    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private var highPressure: Bool { usage.usedPercent >= 85 }
+    private var compact: Bool { height <= 22 }
+
+    private var accent: Color {
+        if copied {
+            return dark ? Color(0x37D39B) : .jade
+        }
+        if highPressure {
+            return dark ? Color(0xF07B74) : Color(0xD3544E)
+        }
+        return dark ? Color(0xF5A84B) : .apricot
+    }
+
+    private var buttonInnerFill: Color {
+        if copied { return accent }
+        if dark {
+            if highPressure { return hover ? Color(0x3A2122) : Color(0x2B191A) }
+            return hover ? Color(0x3B2D1B) : Color(0x2A2014)
+        } else {
+            if highPressure { return hover ? Color(0xFAE4E3) : Color(0xFDF2F1) }
+            return hover ? Color(0xFAECD8) : Color(0xFDF5EB)
+        }
+    }
+
+    private var buttonLabelColor: Color {
+        if copied {
+            return dark ? Color.black : Color.white
+        }
+        return dark ? Color(0xFCE0B6) : accent
+    }
+
+    var body: some View {
+        let ratio = min(max(usage.usedPercent / 100.0, 0), 1)
+        let ringSize: CGFloat = compact ? 10.5 : 12
+        let ringLine: CGFloat = compact ? 1.7 : 1.9
+        let borderFill: Color = copied ? accent : accent.opacity(hover ? 0.58 : 0.40)
+        let innerInset: CGFloat = copied ? 0 : 0.9
+
+        HStack(spacing: targetWidth == nil ? (compact ? 5 : 6) : 0) {
+            HStack(spacing: 3) {
+                ZStack {
+                    Circle()
+                        .strokeBorder(dark ? Color.white.opacity(0.18) : accent.opacity(0.22), lineWidth: ringLine)
+                    Circle()
+                        .inset(by: ringLine / 2)
+                        .trim(from: 0, to: ratio)
+                        .stroke(accent, style: StrokeStyle(lineWidth: ringLine, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                .frame(width: ringSize, height: ringSize)
+
+                Text("\(usage.roundedPercent)%")
+                    .font(.round(compact ? 10 : 11, .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(accent)
+            }
+            .fixedSize()
+
+            if targetWidth != nil {
+                Spacer(minLength: 0)
+            }
+
+            Button(action: action) {
+                Text(copied ? "已复制" : "压缩")
+                    .font(.round(compact ? 10 : 11, .semibold))
+                    .foregroundStyle(buttonLabelColor)
+                    .padding(.horizontal, compact ? 7.5 : 9)
+                    .frame(minWidth: compact ? 38 : 44)
+                    .frame(height: height)
+                    .background(
+                        ZStack {
+                            Capsule().fill(borderFill)
+                            Capsule().fill(buttonInnerFill).padding(innerInset)
+                        }
+                    )
+            }
+            .buttonStyle(Press())
+            .onHover { hover = $0 }
+            .animation(reduced ? nil : .spring(duration: 0.22, bounce: 0.14), value: copied)
+        }
+        .frame(width: targetWidth, alignment: .trailing)
+        .fixedSize(horizontal: targetWidth == nil, vertical: true)
+        .help(run.contextCompactHelp(threshold: threshold))
+    }
+}
+
+struct CopyToastHUDView: View {
+    let command: String
+    var visible: Bool = true
+
+    private let accent = Color(0x37D39B)
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(accent)
+
+            Text("已复制压缩命令")
+                .font(.round(12.5, .semibold))
+                .foregroundStyle(.white)
+
+            Text(command)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(accent)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
+                .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            Text("· ⌘V 回车")
+                .font(.round(11.5, .medium))
+                .foregroundStyle(Color.white.opacity(0.58))
+        }
+        .fixedSize()
+        .padding(.horizontal, 14)
+        .frame(height: 36)
+        .background {
+            ZStack {
+                Capsule().fill(accent.opacity(0.45))
+                Capsule().fill(Color(0x0D1119)).padding(1)
+            }
+        }
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+        .opacity(visible ? 1 : 0)
+        .scaleEffect(visible ? 1 : 0.94)
+        .offset(y: visible ? 0 : -6)
+        .padding(24)
+    }
+}
+
+@MainActor
+final class CopyToastHUD {
+    static let shared = CopyToastHUD()
+
+    private var panel: NSPanel?
+    private var dismissWork: DispatchWorkItem?
+    private var orderOutWork: DispatchWorkItem?
+
+    func show(command: String, duration: TimeInterval = 2.4) {
+        dismissWork?.cancel()
+        orderOutWork?.cancel()
+
+        let targetScreen = NSScreen.screens.first(where: {
+            NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
+        }) ?? NSScreen.main ?? NSScreen.screens.first
+
+        let visibleView = CopyToastHUDView(command: command, visible: true)
+            .environment(\.colorScheme, .dark)
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+
+        let host = NSHostingView(rootView: visibleView)
+        let size = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: size)
+
+        let p: NSPanel
+        if let existing = panel {
+            p = existing
+        } else {
+            p = NSPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.ignoresMouseEvents = true
+            p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            p.isReleasedWhenClosed = false
+            p.hidesOnDeactivate = false
+            panel = p
+        }
+
+        p.contentView = host
+        if let screen = targetScreen {
+            let menuBarHeight = max(screen.frame.maxY - screen.visibleFrame.maxY, screen.safeAreaInsets.top, 28)
+            let x = round(screen.frame.midX - size.width / 2)
+            let y = round(screen.frame.maxY - menuBarHeight - size.height + 10)
+            p.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        } else {
+            p.setContentSize(size)
+        }
+
+        p.alphaValue = 0
+        p.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            p.animator().alphaValue = 1
+        }
+
+        let dismiss = DispatchWorkItem { [weak self] in
+            guard let self, let panel = self.panel else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                panel.animator().alphaValue = 0
+            }
+            let out = DispatchWorkItem { [weak self] in
+                guard let self, let panel = self.panel, panel.alphaValue < 0.05 else { return }
+                panel.orderOut(nil)
+            }
+            self.orderOutWork = out
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: out)
+        }
+        dismissWork = dismiss
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismiss)
+    }
 }

@@ -109,8 +109,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         let captureNotchOpen = args.contains("--preview-notch-open")
         let captureNotchToast = args.contains("--preview-notch-toast")
         let captureNotchWaiting = args.contains("--preview-notch-waiting")
-        let capture = captureFull || captureWidget || capturePill || captureNotchClosed || captureNotchOpen || captureNotchToast || captureNotchWaiting
+        let captureSettings = args.contains("--preview-settings")
+        let captureCopyHUD = args.contains("--preview-copy-hud")
+        let finishDemoCompaction = args.contains("--preview-compaction")
+        let capture = captureFull || captureWidget || capturePill || captureNotchClosed || captureNotchOpen || captureNotchToast || captureNotchWaiting || captureSettings || captureCopyHUD
         if capture || args.contains("--demo") { monitor.toggleDemo(weeklyOnly: args.contains("--weekly-only")) }
+        if finishDemoCompaction, let target = monitor.runs.first(where: { $0.id == "2" }) {
+            monitor.finishExample(target)
+        }
         if captureFull { monitor.mode = .full }
         if captureWidget { monitor.mode = .widget }
         if capturePill { monitor.mode = .pill }
@@ -248,6 +254,56 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
                 if let rep = previewHost.bitmapImageRepForCachingDisplay(in: previewHost.bounds) {
                     previewHost.cacheDisplay(in: previewHost.bounds, to: rep)
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args.last!))
+                }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        if captureCopyHUD {
+            let previewRoot = ZStack {
+                LinearGradient(colors: [Color(0x5E6CE8), Color(0x7C5CE6), Color(0x4C8CF5)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                CopyToastHUDView(command: "/compact", visible: true)
+                    .environment(\.colorScheme, .dark).environment(\.locale, Locale(identifier: "zh_CN"))
+            }
+            let host = NSHostingView(rootView: previewRoot)
+            let size = NSSize(width: max(390, host.fittingSize.width), height: max(110, host.fittingSize.height))
+            host.frame = NSRect(origin: .zero, size: size)
+            let previewWin = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            previewWin.isReleasedWhenClosed = false
+            previewWin.contentView = host
+            previewWin.center()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                withExtendedLifetime(previewWin) {
+                    host.layoutSubtreeIfNeeded()
+                    if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                        host.cacheDisplay(in: host.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args.last!))
+                    }
+                }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        if captureSettings {
+            let previewRoot = Panels(monitor: monitor, panel: .settings)
+                .environment(\.colorScheme, .light).environment(\.locale, Locale(identifier: "zh_CN"))
+            let host = NSHostingView(rootView: previewRoot)
+            let fitting = host.fittingSize
+            let size = NSSize(width: max(492, fitting.width), height: max(500, fitting.height))
+            host.frame = NSRect(origin: .zero, size: size)
+            let previewWin = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            previewWin.isReleasedWhenClosed = false
+            previewWin.contentView = host
+            previewWin.center()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                withExtendedLifetime(previewWin) {
+                    host.layoutSubtreeIfNeeded()
+                    if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                        host.cacheDisplay(in: host.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args.last!))
+                    }
                 }
                 NSApp.terminate(nil)
             }

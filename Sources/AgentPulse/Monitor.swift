@@ -59,6 +59,30 @@ extension AgentRun {
         case .antigravity: "切换到 Antigravity"
         }
     }
+
+    var contextDetailText: String? {
+        guard let usage = contextUsage else { return nil }
+        if usage.recentlyCompacted {
+            return "刚刚完成上下文压缩"
+        }
+        guard usage.maxTokens > 0 else { return nil }
+        let suffix = usage.estimatedLimit ? "，按模型窗口估算" : ""
+        return "\(usage.roundedPercent)%（\(ClockText.tokens(usage.usedTokens)) / \(ClockText.tokens(usage.maxTokens))\(suffix)）"
+    }
+
+    func contextCompactHelp(threshold: Int) -> String {
+        let cmd = provider.compactCommand
+        let target: String
+        switch provider {
+        case .codex: target = client == "Orca" ? "切回 Orca 窗口" : "打开 Codex 会话"
+        case .antigravity: target = "切回 Antigravity 窗口"
+        }
+        guard let usage = contextUsage, usage.maxTokens > 0 else {
+            return "点击复制 \(cmd) 并\(target)"
+        }
+        let approx = usage.estimatedLimit ? "约 " : ""
+        return "当前上下文\(approx)\(ClockText.tokens(usage.usedTokens)) / \(ClockText.tokens(usage.maxTokens))（\(approx)\(usage.roundedPercent)%），已达 \(threshold)% 提醒阈值。点击复制 \(cmd) 并\(target)。"
+    }
 }
 
 enum DisplayMode: String {
@@ -101,6 +125,28 @@ final class Monitor: ObservableObject {
     }
     @Published var alerts = UserDefaults.standard.bool(forKey: "alerts")
     @Published var alertError: String?
+    @Published var compactReminderEnabled: Bool = UserDefaults.standard.object(forKey: "compactReminderEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(compactReminderEnabled, forKey: "compactReminderEnabled")
+            didChange?()
+        }
+    }
+    @Published var compactThreshold: Int = {
+        let raw = UserDefaults.standard.object(forKey: "compactThreshold") as? Int ?? 70
+        return min(max(raw, 40), 90)
+    }() {
+        didSet {
+            let clamped = min(max(compactThreshold, 40), 90)
+            if clamped != compactThreshold {
+                compactThreshold = clamped
+                return
+            }
+            UserDefaults.standard.set(compactThreshold, forKey: "compactThreshold")
+            didChange?()
+        }
+    }
+    @Published private(set) var lastCompactedRunID: String?
+    private var compactResetWork: DispatchWorkItem?
     @Published var hideDockIcon = UserDefaults.standard.bool(forKey: "hideDockIcon") {
         didSet {
             guard oldValue != hideDockIcon else { return }
@@ -216,6 +262,38 @@ final class Monitor: ObservableObject {
     func openSession(byID id: String) {
         if let run = runs.first(where: { $0.id == id }) {
             openSession(for: run)
+        }
+    }
+
+    func needsCompaction(_ run: AgentRun) -> Bool {
+        guard compactReminderEnabled,
+              run.status == .completed,
+              let usage = run.contextUsage,
+              !usage.recentlyCompacted,
+              usage.maxTokens > 0 else { return false }
+        return usage.usedPercent >= Double(compactThreshold)
+    }
+
+    func triggerCompaction(for run: AgentRun, afterJump: (() -> Void)? = nil) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(run.provider.compactCommand, forType: .string)
+
+        CopyToastHUD.shared.show(command: run.provider.compactCommand)
+
+        lastCompactedRunID = run.id
+        compactResetWork?.cancel()
+        let reset = DispatchWorkItem { [weak self] in
+            guard let self, self.lastCompactedRunID == run.id else { return }
+            self.lastCompactedRunID = nil
+        }
+        compactResetWork = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: reset)
+
+        // Brief visual beat so the user sees "已复制" before macOS activates the target app.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { [weak self] in
+            self?.openSession(for: run)
+            afterJump?()
         }
     }
 
@@ -757,11 +835,12 @@ final class Monitor: ObservableObject {
 
 private enum Example {
     static func make(now: Date) -> [Provider: SourceSnapshot] {
-        func run(_ id: String, _ provider: Provider, _ title: String, _ project: String, _ detail: String, _ seconds: Double, done: Bool = false, summary: String = "") -> AgentRun {
+        func run(_ id: String, _ provider: Provider, _ title: String, _ project: String, _ detail: String, _ seconds: Double, done: Bool = false, summary: String = "", context: ContextUsage? = nil) -> AgentRun {
             let model = [Provider.codex: "GPT-5", .antigravity: "Gemini Pro"][provider]!
             return AgentRun(id: id, provider: provider, title: title, project: project, status: done ? .completed : .running,
                             detail: done ? "本轮任务已完成" : detail, started: now.addingTimeInterval(-seconds - (done ? 864 : 0)),
-                            updated: done ? now.addingTimeInterval(-seconds) : now.addingTimeInterval(-1), model: model, summary: summary)
+                            updated: done ? now.addingTimeInterval(-seconds) : now.addingTimeInterval(-1), model: model, summary: summary,
+                            contextUsage: context)
         }
         func history(_ provider: Provider, _ hour: Double, _ week: Double, _ hRate: Double, _ wRate: Double) -> [UsageSample] {
             (0...6).flatMap { i -> [UsageSample] in
@@ -774,14 +853,23 @@ private enum Example {
         }
         return [
             .codex: SourceSnapshot(runs: [
-                run("1", .codex, "重构工作台的快捷指令面板", "orbit-desktop", "正在修改文件", 203),
-                run("2", .codex, "为支付回调补充单元测试", "studio-api", "正在运行测试", 458),
-                run("5", .codex, "修复登录页的键盘遮挡问题", "nomad-ios", "", 552, done: true, summary: "已改用 keyboardLayoutGuide 动态避让输入框，真机与模拟器回归通过。")
+                run("1", .codex, "重构工作台的快捷指令面板", "orbit-desktop", "正在修改文件", 203,
+                    context: ContextUsage(usedTokens: 112_400, maxTokens: 258_400)),
+                run("2", .codex, "为支付回调补充单元测试", "studio-api", "正在运行测试", 458,
+                    context: ContextUsage(usedTokens: 204_200, maxTokens: 258_400)),
+                run("5", .codex, "修复登录页的键盘遮挡问题", "nomad-ios", "", 552, done: true,
+                    summary: "已改用 keyboardLayoutGuide 动态避让输入框，真机与模拟器回归通过。",
+                    context: ContextUsage(usedTokens: 201_550, maxTokens: 258_400))
             ], samples: history(.codex, 52, 36, 20, 15)),
             .antigravity: SourceSnapshot(runs: [
-                run("3", .antigravity, "优化首页卡片的展开动效", "lumen-web", "正在预览效果", 736),
-                run("6", .antigravity, "更新组件库使用文档", "design-kit", "", 1320, done: true, summary: "补齐了 Button、Modal 和 Toast 的交互示例与暗色模式说明。"),
-                run("4", .antigravity, "整理深色模式配色方案", "design-kit", "", 123, done: true, summary: "统一了 6 组表面层级与边框透明度，对比度均已满足 AA 标准。")
+                run("3", .antigravity, "优化首页卡片的展开动效", "lumen-web", "正在预览效果", 736,
+                    context: ContextUsage(usedTokens: 318_000, maxTokens: 1_000_000, estimatedLimit: true)),
+                run("6", .antigravity, "更新组件库使用文档", "design-kit", "", 1320, done: true,
+                    summary: "补齐了 Button、Modal 和 Toast 的交互示例与暗色模式说明。",
+                    context: ContextUsage(usedTokens: 280_000, maxTokens: 1_000_000, estimatedLimit: true)),
+                run("4", .antigravity, "整理深色模式配色方案", "design-kit", "", 123, done: true,
+                    summary: "统一了 6 组表面层级与边框透明度，对比度均已满足 AA 标准。",
+                    context: ContextUsage(usedTokens: 760_000, maxTokens: 1_000_000, estimatedLimit: true))
             ], samples: history(.antigravity, 72, 29, 9, 13))
         ]
     }

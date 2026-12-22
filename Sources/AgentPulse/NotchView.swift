@@ -194,7 +194,7 @@ final class NotchController: ObservableObject {
         guard let updated = runs.first(where: { $0.id == active.run.id }) else { return }
         if active.kind == .waiting && updated.status != .waiting {
             dismissToast()
-        } else if active.run.summary != updated.summary || active.run.title != updated.title {
+        } else if active.run.summary != updated.summary || active.run.title != updated.title || active.run.contextUsage != updated.contextUsage {
             toast = NotchToast(kind: active.kind, run: updated)
         }
     }
@@ -503,6 +503,8 @@ struct NotchView: View {
         let isWaiting = toast.kind == .waiting
         let accent = isWaiting ? Color(0xF5A84B) : Color(0x37D39B)
         let preview = run.previewText
+        let shouldCompact = !isWaiting && monitor.needsCompaction(run)
+        let compactCopied = monitor.lastCompactedRunID == run.id
 
         return HStack(spacing: 8) {
             Button {
@@ -521,6 +523,7 @@ struct NotchView: View {
                             Text(isWaiting ? "\(run.provider.name) 等待你确认" : "\(run.provider.name) 任务已完成")
                                 .font(.round(10.5, .semibold))
                                 .foregroundStyle(accent)
+                                .fixedSize()
                             Text("· \(run.title)")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(0.72))
@@ -541,51 +544,69 @@ struct NotchView: View {
             }
             .buttonStyle(Press())
 
-            HStack(spacing: 5) {
-                Button {
-                    monitor.openSession(for: run)
-                    controller.dismissToast()
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(isWaiting ? "去处理" : "前往")
-                            .font(.round(11, .semibold))
-                        Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 8.5, weight: .bold))
-                    }
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 9)
-                    .frame(height: 24)
-                    .background(accent, in: Capsule())
-                }
-                .buttonStyle(Press())
-                .help(run.openActionHelp)
-
-                if isWaiting {
+            VStack(alignment: .trailing, spacing: 5) {
+                HStack(spacing: 5) {
                     Button {
-                        monitor.dismissWaiting([run])
+                        monitor.openSession(for: run)
                         controller.dismissToast()
                     } label: {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(accent)
-                            .frame(width: 22, height: 22)
-                            .background(accent.opacity(0.22), in: Circle())
+                        HStack(spacing: 3) {
+                            Text(isWaiting ? "去处理" : "前往")
+                                .font(.round(11, .semibold))
+                            Image(systemName: "arrow.up.forward")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .foregroundStyle(.black)
+                        .frame(width: shouldCompact ? 59 : nil, height: 23)
+                        .padding(.horizontal, shouldCompact ? 0 : 9)
+                        .background(accent, in: Capsule())
                     }
                     .buttonStyle(Press())
-                    .help("已处理，忽略此待确认")
+                    .help(run.openActionHelp)
+
+                    if isWaiting {
+                        Button {
+                            monitor.dismissWaiting([run])
+                            controller.dismissToast()
+                        } label: {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(accent)
+                                .frame(width: 22, height: 22)
+                                .background(accent.opacity(0.22), in: Circle())
+                        }
+                        .buttonStyle(Press())
+                        .help("已处理，忽略此待确认")
+                    }
+
+                    Button {
+                        controller.dismissToast()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.58))
+                            .frame(width: 20, height: 20)
+                            .background(Color.white.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(Press())
+                    .help("关闭提醒")
                 }
 
-                Button {
-                    controller.dismissToast()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .frame(width: 20, height: 20)
-                        .background(Color.white.opacity(0.08), in: Circle())
+                if shouldCompact, let usage = run.contextUsage {
+                    ContextCompactBadge(
+                        run: run,
+                        usage: usage,
+                        threshold: monitor.compactThreshold,
+                        copied: compactCopied,
+                        dark: true,
+                        height: 20,
+                        targetWidth: 84
+                    ) {
+                        monitor.triggerCompaction(for: run) {
+                            controller.dismissToast()
+                        }
+                    }
                 }
-                .buttonStyle(Press())
-                .help("关闭提醒")
             }
             .fixedSize()
         }
@@ -1087,42 +1108,77 @@ struct NotchView: View {
                     }
                     .fixedSize()
                 } else if unread {
-                    HStack(spacing: 5) {
-                        Button {
-                            monitor.openSession(for: run)
-                            controller.collapse()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text("前往").font(.round(10.5, .semibold))
-                                Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .bold))
+                    let showCompact = monitor.needsCompaction(run)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        HStack(spacing: 5) {
+                            Button {
+                                monitor.openSession(for: run)
+                                controller.collapse()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text("前往").font(.round(10.5, .semibold))
+                                    Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .bold))
+                                }
+                                .foregroundStyle(.black)
+                                .frame(width: showCompact ? 58 : nil, height: 21)
+                                .padding(.horizontal, showCompact ? 0 : 7.5)
+                                .background(Color(0x37D39B), in: Capsule())
                             }
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 7.5)
-                            .frame(height: 21)
-                            .background(Color(0x37D39B), in: Capsule())
-                        }
-                        .buttonStyle(Press())
-                        .help(run.provider == .codex ? "打开 Codex 会话并标记已处理" : "切换到 Antigravity 并标记已处理")
+                            .buttonStyle(Press())
+                            .help(run.provider == .codex ? "打开 Codex 会话并标记已处理" : "切换到 Antigravity 并标记已处理")
 
-                        Button {
-                            monitor.acknowledge([run])
-                        } label: {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(Color(0x37D39B))
-                                .frame(width: 21, height: 21)
-                                .background(Color(0x37D39B).opacity(0.20), in: Circle())
+                            Button {
+                                monitor.acknowledge([run])
+                            } label: {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(Color(0x37D39B))
+                                    .frame(width: 21, height: 21)
+                                    .background(Color(0x37D39B).opacity(0.20), in: Circle())
+                            }
+                            .buttonStyle(Press())
+                            .help("仅标记已处理")
                         }
-                        .buttonStyle(Press())
-                        .help("仅标记已处理")
+
+                        if showCompact, let usage = run.contextUsage {
+                            ContextCompactBadge(
+                                run: run,
+                                usage: usage,
+                                threshold: monitor.compactThreshold,
+                                copied: monitor.lastCompactedRunID == run.id,
+                                dark: true,
+                                height: 20,
+                                targetWidth: 84
+                            ) {
+                                monitor.triggerCompaction(for: run) {
+                                    controller.collapse()
+                                }
+                            }
+                        }
                     }
                     .fixedSize()
                 } else {
-                    HStack(spacing: 5) {
-                        Text(ClockText.ago(run.updated, now: monitor.now))
-                            .font(.round(10))
-                            .foregroundStyle(Color.white.opacity(0.45))
-                        darkJumpButton(for: run)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        HStack(spacing: 5) {
+                            Text(ClockText.ago(run.updated, now: monitor.now))
+                                .font(.round(10))
+                                .foregroundStyle(Color.white.opacity(0.45))
+                            darkJumpButton(for: run)
+                        }
+                        if monitor.needsCompaction(run), let usage = run.contextUsage {
+                            ContextCompactBadge(
+                                run: run,
+                                usage: usage,
+                                threshold: monitor.compactThreshold,
+                                copied: monitor.lastCompactedRunID == run.id,
+                                dark: true,
+                                height: 20
+                            ) {
+                                monitor.triggerCompaction(for: run) {
+                                    controller.collapse()
+                                }
+                            }
+                        }
                     }
                     .fixedSize()
                 }
@@ -1139,6 +1195,9 @@ struct NotchView: View {
                             Text("·")
                             Text(run.model)
                         }
+                    }
+                    if let ctxText = run.contextDetailText {
+                        Text("上下文 \(ctxText)")
                     }
                     Text("开始 \(ClockText.stamp(run.started)) · 更新 \(ClockText.stamp(run.updated))")
                     if !run.summary.isEmpty && !unread && !waiting {

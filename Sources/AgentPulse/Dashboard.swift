@@ -148,6 +148,44 @@ struct Panels: View {
                         .toggleStyle(.switch).controlSize(.small)
                     Spacer()
                 }
+                Divider().opacity(0.6)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Toggle("任务完成时提醒压缩上下文", isOn: $monitor.compactReminderEnabled)
+                            .toggleStyle(.switch).controlSize(.small)
+                        Spacer()
+                    }
+                    if monitor.compactReminderEnabled {
+                        HStack(spacing: 8) {
+                            Text("触发阈值")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Color.quiet)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(monitor.compactThreshold) },
+                                    set: { monitor.compactThreshold = Int($0.rounded()) }
+                                ),
+                                in: 40...90,
+                                step: 5
+                            )
+                            .controlSize(.small)
+                            .tint(Color.apricot)
+                            Text("\(monitor.compactThreshold)%")
+                                .font(.round(11.5, .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.apricot)
+                                .padding(.horizontal, 7)
+                                .frame(minWidth: 42, minHeight: 20)
+                                .background(Color.apricot.opacity(0.12), in: Capsule())
+                        }
+                        .padding(.leading, 4)
+                        Text("仅在完成态且上下文占比达到阈值时展示，点击一键复制 /compact 并切回会话。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.quiet)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 4)
+                    }
+                }
             }
             .onAppear { monitor.syncLoginItemStatus() }
             if let error = monitor.alertError { Text(error).foregroundStyle(Color.apricot).font(.caption) }
