@@ -511,10 +511,19 @@ impl Monitor {
                 win32::open_target("codex://");
             }
             Provider::Antigravity => {
-                if !win32::focus_window_by_process_or_title(&["Antigravity.exe"], &["Antigravity"])
-                {
-                    win32::open_target("antigravity://");
+                if win32::focus_window_by_process_or_title(&["Antigravity.exe"], &["Antigravity"]) {
+                    return;
                 }
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    let exe = PathBuf::from(local)
+                        .join("Programs")
+                        .join("antigravity")
+                        .join("Antigravity.exe");
+                    if exe.is_file() && win32::open_target(&exe.to_string_lossy()) {
+                        return;
+                    }
+                }
+                win32::open_target("antigravity://");
             }
         }
     }

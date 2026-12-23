@@ -652,9 +652,19 @@ export const CapsuleView: React.FC<{ ctrl: PulseController }> = ({ ctrl }) => {
                           </button>
                         </div>
                       ) : (
-                        <span className="text-[10.5px] text-white/45">
-                          {formatAgo(run.updated, nowTick)}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10.5px] text-white/45">
+                            {formatAgo(run.updated, nowTick)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => ctrl.openSession(run.id)}
+                            className="w-5 h-5 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white/75 hover:text-white"
+                            title="前往会话"
+                          >
+                            <ArrowUpRight className="w-3 h-3" />
+                          </button>
+                        </div>
                       )}
 
                       {showCompact && (
