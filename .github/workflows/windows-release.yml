@@ -72,10 +72,12 @@ jobs:
             Compress-Archive -Path $exe -DestinationPath "$outDir/AgentPulse-v$ver-windows-x64-portable.zip" -Force
           }
 
-          Get-ChildItem $outDir -File | ForEach-Object {
+          $files = Get-ChildItem $outDir -File
+          $sums = $files | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
-          } | Out-File -Encoding ascii "$outDir/SHA256SUMS-windows.txt"
+          }
+          $sums | Out-File -Encoding ascii "$outDir/SHA256SUMS-windows.txt"
 
           Get-ChildItem $outDir
 
