@@ -18,8 +18,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_notification::NotificationExt;
 
 const CAPSULE_COLLAPSED: (f64, f64) = (388.0, 68.0);
-const CAPSULE_TOAST: (f64, f64) = (444.0, 188.0);
-const CAPSULE_DRAWER: (f64, f64) = (428.0, 558.0);
+const CAPSULE_TOAST: (f64, f64) = (444.0, 204.0);
+const CAPSULE_DRAWER: (f64, f64) = (428.0, 566.0);
 const WIDGET_SIZE: (f64, f64) = (368.0, 560.0);
 const FULL_SIZE: (f64, f64) = (1080.0, 742.0);
 
@@ -39,9 +39,11 @@ struct SettingsPatch {
     agy_enabled: Option<bool>,
 }
 
-fn emit_state(app: &AppHandle, monitor: &Monitor) {
-    let snap = monitor.snapshot();
-    let _ = app.emit("pulse://state", &snap);
+/// Emits state to webviews and updates tray tooltip.
+/// IMPORTANT: Never call while holding `monitor.lock()`, because `tray.set_tooltip`
+/// dispatches synchronously to the Win32 main UI thread and would AB-BA deadlock.
+fn emit_snapshot(app: &AppHandle, snap: &AppSnapshot) {
+    let _ = app.emit("pulse://state", snap);
     if let Some(tray) = app.tray_by_id("agent-pulse-tray") {
         let mut tip = format!("Agent Pulse · {} 项进行中", snap.running_count);
         if snap.waiting_count > 0 {
@@ -113,10 +115,18 @@ fn resize_capsule_preserving_center(app: &AppHandle, target_w: f64, target_h: f6
     }
 }
 
-fn show_main_mode(app: &AppHandle, state: &SharedState, mode: DisplayMode, open_sheet: Option<&str>) {
-    if let Ok(mut mon) = state.monitor.lock() {
+fn show_main_mode(
+    app: &AppHandle,
+    monitor: &Arc<Mutex<Monitor>>,
+    mode: DisplayMode,
+    open_sheet: Option<&str>,
+) {
+    let snap = monitor.lock().ok().map(|mut mon| {
         mon.mode = mode;
-        emit_state(app, &mon);
+        mon.snapshot()
+    });
+    if let Some(ref s) = snap {
+        emit_snapshot(app, s);
     }
     if mode == DisplayMode::Capsule {
         if let Some(main) = app.get_webview_window("main") {
@@ -135,8 +145,8 @@ fn show_main_mode(app: &AppHandle, state: &SharedState, mode: DisplayMode, open_
             DisplayMode::Capsule => WIDGET_SIZE,
         };
         let _ = main.set_size(LogicalSize::new(w, h));
-        if let Ok(mon) = state.monitor.lock() {
-            let _ = main.set_always_on_top(mon.snapshot().pinned);
+        if let Some(ref s) = snap {
+            let _ = main.set_always_on_top(s.pinned);
         }
         let _ = main.show();
         let _ = main.unminimize();
@@ -148,184 +158,301 @@ fn show_main_mode(app: &AppHandle, state: &SharedState, mode: DisplayMode, open_
 }
 
 fn spawn_quota_syncs(app: AppHandle, monitor: Arc<Mutex<Monitor>>, force: bool) {
-    let codex_login = monitor
-        .lock()
-        .ok()
-        .and_then(|mut m| m.should_poll_codex_quota(force));
-    if let Some(login) = codex_login {
+    let codex_task = monitor.lock().ok().and_then(|mut m| {
+        m.should_poll_codex_quota(force)
+            .map(|login| (login, m.home.clone(), m.cached_codex_bin()))
+    });
+    if let Some((login, home, cached_bin)) = codex_task {
         let app_c = app.clone();
         let mon_c = monitor.clone();
-        let home = mon_c.lock().map(|m| m.home.clone()).unwrap_or_default();
         tauri::async_runtime::spawn_blocking(move || {
-            let result = CodexQuota::fetch(&home, Duration::from_secs(15));
-            let notifs = if let Ok(mut mon) = mon_c.lock() {
-                let n = mon.apply_codex_quota(login, result);
-                emit_state(&app_c, &mon);
-                n
-            } else {
-                Vec::new()
-            };
-            send_notifications(&app_c, notifs);
+            let result =
+                CodexQuota::fetch_with_hint(&home, cached_bin.as_deref(), Duration::from_secs(15));
+            let update = mon_c.lock().ok().map(|mut mon| {
+                let notifs = mon.apply_codex_quota(login, result);
+                (mon.snapshot(), notifs)
+            });
+            if let Some((snap, notifs)) = update {
+                emit_snapshot(&app_c, &snap);
+                send_notifications(&app_c, notifs);
+            }
         });
     }
 
-    let should_agy = monitor
-        .lock()
-        .ok()
-        .map(|mut m| m.should_poll_agy(force))
-        .unwrap_or(false);
-    if should_agy {
+    let agy_home = monitor.lock().ok().and_then(|mut m| {
+        if m.should_poll_agy(force) {
+            Some(m.home.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(home) = agy_home {
         let app_a = app.clone();
         let mon_a = monitor.clone();
-        let home = mon_a.lock().map(|m| m.home.clone()).unwrap_or_default();
         tauri::async_runtime::spawn_blocking(move || {
             let result = AgyUsage::new(home).fetch();
-            let notifs = if let Ok(mut mon) = mon_a.lock() {
-                let n = mon.apply_agy_result(result);
-                emit_state(&app_a, &mon);
-                n
-            } else {
-                Vec::new()
-            };
-            send_notifications(&app_a, notifs);
+            let update = mon_a.lock().ok().map(|mut mon| {
+                let notifs = mon.apply_agy_result(result);
+                (mon.snapshot(), notifs)
+            });
+            if let Some((snap, notifs)) = update {
+                emit_snapshot(&app_a, &snap);
+                send_notifications(&app_a, notifs);
+            }
         });
     }
 }
 
 #[tauri::command]
-fn get_snapshot(state: State<'_, SharedState>) -> AppSnapshot {
-    state.monitor.lock().unwrap().snapshot()
+async fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    tauri::async_runtime::spawn_blocking(move || mon.lock().unwrap().snapshot())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn refresh_now(app: AppHandle, state: State<'_, SharedState>, force_usage: bool) -> AppSnapshot {
-    let providers: HashSet<Provider> = Provider::ALL.into_iter().collect();
-    let notifs = {
-        let mut mon = state.monitor.lock().unwrap();
-        let n = mon.poll_readers(&providers);
-        emit_state(&app, &mon);
-        n
-    };
+async fn refresh_now(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    force_usage: bool,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let (snap, notifs) = tauri::async_runtime::spawn_blocking(move || {
+        let providers: HashSet<Provider> = Provider::ALL.into_iter().collect();
+        let mut guard = mon.lock().unwrap();
+        let n = guard.poll_readers(&providers);
+        (guard.snapshot(), n)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    emit_snapshot(&app, &snap);
     send_notifications(&app, notifs);
     spawn_quota_syncs(app.clone(), state.monitor.clone(), force_usage);
-    state.monitor.lock().unwrap().snapshot()
+    Ok(snap)
 }
 
 #[tauri::command]
-fn set_display_mode(
+async fn set_display_mode(
     app: AppHandle,
     state: State<'_, SharedState>,
     mode: DisplayMode,
     open_sheet: Option<String>,
-) {
-    show_main_mode(&app, &state, mode, open_sheet.as_deref());
+) -> Result<(), String> {
+    show_main_mode(&app, &state.monitor, mode, open_sheet.as_deref());
+    Ok(())
 }
 
 #[tauri::command]
-fn set_capsule_view_state(app: AppHandle, view_state: String) {
+async fn set_capsule_view_state(app: AppHandle, view_state: String) {
     let (w, h) = match view_state.as_str() {
         "drawer" => CAPSULE_DRAWER,
         "toast" => CAPSULE_TOAST,
         _ => CAPSULE_COLLAPSED,
     };
     resize_capsule_preserving_center(&app, w, h);
-}
-
-#[tauri::command]
-fn snap_capsule_top_center(app: AppHandle, state: State<'_, SharedState>) {
-    position_capsule_top_center(&app, CAPSULE_COLLAPSED.0);
-    if let Ok(mut mon) = state.monitor.lock() {
-        mon.set_capsule_position(None);
-    }
-}
-
-#[tauri::command]
-fn save_capsule_position(app: AppHandle, state: State<'_, SharedState>) {
-    if let Some(cap) = app.get_webview_window("capsule") {
-        if let Ok(pos) = cap.outer_position() {
-            if let Ok(mut mon) = state.monitor.lock() {
-                mon.set_capsule_position(Some((pos.x, pos.y)));
-            }
+    if view_state == "toast" {
+        if let Some(cap) = app.get_webview_window("capsule") {
+            win32::show_window_no_activate(&cap);
         }
     }
 }
 
 #[tauri::command]
-fn set_provider(app: AppHandle, state: State<'_, SharedState>, provider: Provider) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.provider = provider;
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn snap_capsule_top_center(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    position_capsule_top_center(&app, CAPSULE_COLLAPSED.0);
+    let mon = state.monitor.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut guard) = mon.lock() {
+            guard.set_capsule_position(None);
+        }
+    })
+    .await;
+    Ok(())
 }
 
 #[tauri::command]
-fn toggle_demo(app: AppHandle, state: State<'_, SharedState>) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.toggle_demo();
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn save_capsule_position(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    if let Some(cap) = app.get_webview_window("capsule") {
+        if let Ok(pos) = cap.outer_position() {
+            let mon = state.monitor.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(mut guard) = mon.lock() {
+                    guard.set_capsule_position(Some((pos.x, pos.y)));
+                }
+            })
+            .await;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn finish_demo_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.finish_demo_run(&id);
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn set_provider(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    provider: Provider,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.provider = provider;
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn trigger_demo_waiting(app: AppHandle, state: State<'_, SharedState>) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.trigger_demo_waiting();
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn toggle_demo(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.toggle_demo();
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn acknowledge_runs(app: AppHandle, state: State<'_, SharedState>, ids: Vec<String>) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.acknowledge(&ids);
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn finish_demo_run(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.finish_demo_run(&id);
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn dismiss_waiting_runs(
+async fn trigger_demo_waiting(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.trigger_demo_waiting();
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn acknowledge_runs(
     app: AppHandle,
     state: State<'_, SharedState>,
     ids: Vec<String>,
-) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.dismiss_waiting(&ids);
-    emit_state(&app, &mon);
-    mon.snapshot()
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.acknowledge(&ids);
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn dismiss_toast(app: AppHandle, state: State<'_, SharedState>) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.dismiss_toast();
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn dismiss_waiting_runs(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    ids: Vec<String>,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.dismiss_waiting(&ids);
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn open_session(app: AppHandle, state: State<'_, SharedState>, id: String) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.open_session(&id);
-    emit_state(&app, &mon);
-    mon.snapshot()
+async fn dismiss_toast(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.dismiss_toast();
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn open_folder(state: State<'_, SharedState>, folder: String) {
-    let mon = state.monitor.lock().unwrap();
-    mon.open_folder(&folder);
+async fn open_session(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.open_session(&id);
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn trigger_compaction(app: AppHandle, state: State<'_, SharedState>, id: String) -> AppSnapshot {
+async fn open_folder(state: State<'_, SharedState>, folder: String) -> Result<(), String> {
+    let mon = state.monitor.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(guard) = mon.lock() {
+            guard.open_folder(&folder);
+        }
+    })
+    .await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn trigger_compaction(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
     let _ = app.clipboard().write_text("/compact");
     let _ = app.emit("pulse://copy-hud", "/compact");
     let mon_arc = state.monitor.clone();
@@ -333,23 +460,38 @@ fn trigger_compaction(app: AppHandle, state: State<'_, SharedState>, id: String)
     let id_clone = id.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(260)).await;
-        if let Ok(mut mon) = mon_arc.lock() {
-            mon.open_session(&id_clone);
-            emit_state(&app_clone, &mon);
+        let snap = tauri::async_runtime::spawn_blocking(move || {
+            mon_arc.lock().ok().map(|mut mon| {
+                mon.open_session(&id_clone);
+                mon.snapshot()
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(s) = snap {
+            emit_snapshot(&app_clone, &s);
         }
     });
-    state.monitor.lock().unwrap().snapshot()
+    let mon = state.monitor.clone();
+    tauri::async_runtime::spawn_blocking(move || mon.lock().unwrap().snapshot())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn update_settings(
+async fn update_settings(
     app: AppHandle,
     state: State<'_, SharedState>,
     patch: SettingsPatch,
-) -> AppSnapshot {
-    let snap = {
-        let mut mon = state.monitor.lock().unwrap();
-        mon.update_settings(
+) -> Result<AppSnapshot, String> {
+    let capsule_enabled = patch.capsule_enabled;
+    let pinned = patch.pinned;
+    let agy_enabled = patch.agy_enabled;
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.update_settings(
             patch.alerts,
             patch.capsule_enabled,
             patch.pinned,
@@ -357,10 +499,13 @@ fn update_settings(
             patch.compact_threshold,
             patch.agy_enabled,
         );
-        emit_state(&app, &mon);
-        mon.snapshot()
-    };
-    if let Some(enabled) = patch.capsule_enabled {
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    emit_snapshot(&app, &snap);
+    if let Some(enabled) = capsule_enabled {
         if let Some(cap) = app.get_webview_window("capsule") {
             if enabled {
                 win32::show_window_no_activate(&cap);
@@ -369,23 +514,23 @@ fn update_settings(
             }
         }
     }
-    if let Some(pinned) = patch.pinned {
+    if let Some(p) = pinned {
         if let Some(main) = app.get_webview_window("main") {
-            let _ = main.set_always_on_top(pinned);
+            let _ = main.set_always_on_top(p);
         }
     }
-    if patch.agy_enabled == Some(true) {
+    if agy_enabled == Some(true) {
         spawn_quota_syncs(app.clone(), state.monitor.clone(), true);
     }
-    snap
+    Ok(snap)
 }
 
 #[tauri::command]
-fn set_launch_at_login(
+async fn set_launch_at_login(
     app: AppHandle,
     state: State<'_, SharedState>,
     enabled: bool,
-) -> AppSnapshot {
+) -> Result<AppSnapshot, String> {
     let autolaunch = app.autolaunch();
     let _ = if enabled {
         autolaunch.enable()
@@ -393,93 +538,125 @@ fn set_launch_at_login(
         autolaunch.disable()
     };
     let actual = autolaunch.is_enabled().unwrap_or(enabled);
-    let mut mon = state.monitor.lock().unwrap();
-    mon.launch_at_login = actual;
-    emit_state(&app, &mon);
-    mon.snapshot()
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.launch_at_login = actual;
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn record_manual_sample(
+async fn record_manual_sample(
     app: AppHandle,
     state: State<'_, SharedState>,
     sample: UsageSample,
-) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.record_manual(sample);
-    emit_state(&app, &mon);
-    mon.snapshot()
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.record_manual(sample);
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn remove_manual_sample(
+async fn remove_manual_sample(
     app: AppHandle,
     state: State<'_, SharedState>,
     date: f64,
     provider: Provider,
     kind: WindowKind,
-) -> AppSnapshot {
-    let mut mon = state.monitor.lock().unwrap();
-    mon.remove_manual(date, provider, kind);
-    emit_state(&app, &mon);
-    mon.snapshot()
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = mon.lock().unwrap();
+        guard.remove_manual(date, provider, kind);
+        guard.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn add_custom_codex_root(
+async fn add_custom_codex_root(
     app: AppHandle,
     state: State<'_, SharedState>,
     path: String,
-) -> AppSnapshot {
-    let added = {
-        let mut mon = state.monitor.lock().unwrap();
-        mon.add_custom_codex_root(&path)
-    };
-    if added {
-        let roots = state.monitor.lock().unwrap().custom_root_paths();
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let watcher = state.watcher.clone();
+    let (snap, notifs) = tauri::async_runtime::spawn_blocking(move || {
+        let (added, roots) = {
+            let mut guard = mon.lock().unwrap();
+            let ok = guard.add_custom_codex_root(&path);
+            (ok, guard.custom_root_paths())
+        };
+        if added {
+            let labels = {
+                let mut w = watcher.lock().unwrap();
+                w.rebuild(&roots);
+                w.active_labels()
+            };
+            let mut guard = mon.lock().unwrap();
+            guard.set_watch_labels(labels);
+            let mut set = HashSet::new();
+            set.insert(Provider::Codex);
+            let notifs = guard.poll_readers(&set);
+            (guard.snapshot(), notifs)
+        } else {
+            let guard = mon.lock().unwrap();
+            (guard.snapshot(), Vec::new())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
+    send_notifications(&app, notifs);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn remove_custom_codex_root(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    path: String,
+) -> Result<AppSnapshot, String> {
+    let mon = state.monitor.clone();
+    let watcher = state.watcher.clone();
+    let (snap, notifs) = tauri::async_runtime::spawn_blocking(move || {
+        let roots = {
+            let mut guard = mon.lock().unwrap();
+            guard.remove_custom_codex_root(&path);
+            guard.custom_root_paths()
+        };
         let labels = {
-            let mut w = state.watcher.lock().unwrap();
+            let mut w = watcher.lock().unwrap();
             w.rebuild(&roots);
             w.active_labels()
         };
-        let mut mon = state.monitor.lock().unwrap();
-        mon.set_watch_labels(labels);
+        let mut guard = mon.lock().unwrap();
+        guard.set_watch_labels(labels);
         let mut set = HashSet::new();
         set.insert(Provider::Codex);
-        let notifs = mon.poll_readers(&set);
-        emit_state(&app, &mon);
-        send_notifications(&app, notifs);
-    } else {
-        let mon = state.monitor.lock().unwrap();
-        emit_state(&app, &mon);
-    }
-    state.monitor.lock().unwrap().snapshot()
-}
-
-#[tauri::command]
-fn remove_custom_codex_root(
-    app: AppHandle,
-    state: State<'_, SharedState>,
-    path: String,
-) -> AppSnapshot {
-    {
-        let mut mon = state.monitor.lock().unwrap();
-        mon.remove_custom_codex_root(&path);
-    }
-    let roots = state.monitor.lock().unwrap().custom_root_paths();
-    let labels = {
-        let mut w = state.watcher.lock().unwrap();
-        w.rebuild(&roots);
-        w.active_labels()
-    };
-    let mut mon = state.monitor.lock().unwrap();
-    mon.set_watch_labels(labels);
-    let mut set = HashSet::new();
-    set.insert(Provider::Codex);
-    let notifs = mon.poll_readers(&set);
-    emit_state(&app, &mon);
+        let notifs = guard.poll_readers(&set);
+        (guard.snapshot(), notifs)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_snapshot(&app, &snap);
     send_notifications(&app, notifs);
-    mon.snapshot()
+    Ok(snap)
 }
 
 pub fn run() {
@@ -523,11 +700,10 @@ pub fn run() {
             // Configure floating horizontal capsule window
             if let Some(cap) = app.get_webview_window("capsule") {
                 win32::configure_capsule_window(&cap);
-                let saved_pos = mon_setup.lock().ok().and_then(|m| m.capsule_position());
-                let enabled = mon_setup
+                let (saved_pos, enabled) = mon_setup
                     .lock()
-                    .map(|m| m.snapshot().capsule_enabled)
-                    .unwrap_or(true);
+                    .map(|m| (m.capsule_position(), m.snapshot().capsule_enabled))
+                    .unwrap_or((None, true));
                 if let Some((x, y)) = saved_pos {
                     let _ = cap.set_position(PhysicalPosition::new(x, y));
                 } else {
@@ -592,55 +768,87 @@ pub fn run() {
                 .menu(&tray_menu)
                 .tooltip("Agent Pulse · 监控 Codex & Antigravity")
                 .on_menu_event(|app, event| {
-                    let state = app.state::<SharedState>();
-                    match event.id().as_ref() {
-                        "toggle-capsule" => {
-                            let next = !state.monitor.lock().unwrap().snapshot().capsule_enabled;
-                            {
-                                let mut mon = state.monitor.lock().unwrap();
-                                mon.update_settings(None, Some(next), None, None, None, None);
-                                emit_state(app, &mon);
-                            }
-                            if let Some(cap) = app.get_webview_window("capsule") {
-                                if next {
-                                    win32::show_window_no_activate(&cap);
-                                } else {
-                                    let _ = cap.hide();
+                    let id = event.id().as_ref().to_string();
+                    if id == "quit" {
+                        app.exit(0);
+                        return;
+                    }
+                    let app_h = app.clone();
+                    let mon_arc = app.state::<SharedState>().monitor.clone();
+                    tauri::async_runtime::spawn(async move {
+                        match id.as_str() {
+                            "toggle-capsule" => {
+                                let res = tauri::async_runtime::spawn_blocking(move || {
+                                    let mut mon = mon_arc.lock().unwrap();
+                                    let next = !mon.snapshot().capsule_enabled;
+                                    mon.update_settings(None, Some(next), None, None, None, None);
+                                    (next, mon.snapshot())
+                                })
+                                .await;
+                                if let Ok((next, snap)) = res {
+                                    emit_snapshot(&app_h, &snap);
+                                    if let Some(cap) = app_h.get_webview_window("capsule") {
+                                        if next {
+                                            win32::show_window_no_activate(&cap);
+                                        } else {
+                                            let _ = cap.hide();
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        "snap-capsule" => {
-                            position_capsule_top_center(app, CAPSULE_COLLAPSED.0);
-                            if let Ok(mut mon) = state.monitor.lock() {
-                                mon.set_capsule_position(None);
+                            "snap-capsule" => {
+                                position_capsule_top_center(&app_h, CAPSULE_COLLAPSED.0);
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    if let Ok(mut mon) = mon_arc.lock() {
+                                        mon.set_capsule_position(None);
+                                    }
+                                })
+                                .await;
                             }
+                            "open-widget" => {
+                                show_main_mode(&app_h, &mon_arc, DisplayMode::Widget, None);
+                            }
+                            "open-full" => {
+                                show_main_mode(&app_h, &mon_arc, DisplayMode::Full, None);
+                            }
+                            "toggle-demo" => {
+                                let res = tauri::async_runtime::spawn_blocking(move || {
+                                    let mut mon = mon_arc.lock().unwrap();
+                                    mon.toggle_demo();
+                                    mon.snapshot()
+                                })
+                                .await;
+                                if let Ok(snap) = res {
+                                    emit_snapshot(&app_h, &snap);
+                                }
+                            }
+                            "refresh" => {
+                                let mon_bg = mon_arc.clone();
+                                let res = tauri::async_runtime::spawn_blocking(move || {
+                                    let all: HashSet<Provider> =
+                                        Provider::ALL.into_iter().collect();
+                                    let mut mon = mon_bg.lock().unwrap();
+                                    let n = mon.poll_readers(&all);
+                                    (mon.snapshot(), n)
+                                })
+                                .await;
+                                if let Ok((snap, notifs)) = res {
+                                    emit_snapshot(&app_h, &snap);
+                                    send_notifications(&app_h, notifs);
+                                }
+                                spawn_quota_syncs(app_h, mon_arc, true);
+                            }
+                            "open-settings" => {
+                                show_main_mode(
+                                    &app_h,
+                                    &mon_arc,
+                                    DisplayMode::Full,
+                                    Some("settings"),
+                                );
+                            }
+                            _ => {}
                         }
-                        "open-widget" => show_main_mode(app, &state, DisplayMode::Widget, None),
-                        "open-full" => show_main_mode(app, &state, DisplayMode::Full, None),
-                        "toggle-demo" => {
-                            let mut mon = state.monitor.lock().unwrap();
-                            mon.toggle_demo();
-                            emit_state(app, &mon);
-                        }
-                        "refresh" => {
-                            let all: HashSet<Provider> = Provider::ALL.into_iter().collect();
-                            let notifs = {
-                                let mut mon = state.monitor.lock().unwrap();
-                                let n = mon.poll_readers(&all);
-                                emit_state(app, &mon);
-                                n
-                            };
-                            send_notifications(app, notifs);
-                            spawn_quota_syncs(app.clone(), state.monitor.clone(), true);
-                        }
-                        "open-settings" => {
-                            show_main_mode(app, &state, DisplayMode::Full, Some("settings"));
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    }
+                    });
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -649,15 +857,17 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        let state = app.state::<SharedState>();
-                        if let Some(main) = app.get_webview_window("main") {
-                            if main.is_visible().unwrap_or(false) {
-                                let _ = main.hide();
-                            } else {
-                                show_main_mode(app, &state, DisplayMode::Widget, None);
+                        let app_h = tray.app_handle().clone();
+                        let mon_arc = app_h.state::<SharedState>().monitor.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(main) = app_h.get_webview_window("main") {
+                                if main.is_visible().unwrap_or(false) {
+                                    let _ = main.hide();
+                                } else {
+                                    show_main_mode(&app_h, &mon_arc, DisplayMode::Widget, None);
+                                }
                             }
-                        }
+                        });
                     }
                 });
 
@@ -666,16 +876,20 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // Start directory watcher
-            {
-                let roots = mon_setup.lock().unwrap().custom_root_paths();
+            // Start directory watcher off the main UI thread
+            let mon_init_w = mon_setup.clone();
+            let watch_init = watch_setup.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let roots = mon_init_w.lock().unwrap().custom_root_paths();
                 let labels = {
-                    let mut w = watch_setup.lock().unwrap();
+                    let mut w = watch_init.lock().unwrap();
                     w.rebuild(&roots);
                     w.active_labels()
                 };
-                mon_setup.lock().unwrap().set_watch_labels(labels);
-            }
+                if let Ok(mut mon) = mon_init_w.lock() {
+                    mon.set_watch_labels(labels);
+                }
+            });
 
             // Debounced file-watch consumer
             let handle_watch = handle.clone();
@@ -691,17 +905,19 @@ pub fn run() {
                     let dirty = std::mem::take(&mut pending);
                     let mon_bg = mon_watch.clone();
                     let app_bg = handle_watch.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        let notifs = if let Ok(mut mon) = mon_bg.lock() {
-                            let n = mon.poll_readers(&dirty);
-                            emit_state(&app_bg, &mon);
-                            n
-                        } else {
-                            Vec::new()
-                        };
-                        send_notifications(&app_bg, notifs);
+                    let res = tauri::async_runtime::spawn_blocking(move || {
+                        mon_bg.lock().ok().map(|mut mon| {
+                            let notifs = mon.poll_readers(&dirty);
+                            (mon.snapshot(), notifs)
+                        })
                     })
-                    .await;
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some((snap, notifs)) = res {
+                        emit_snapshot(&app_bg, &snap);
+                        send_notifications(&app_bg, notifs);
+                    }
                 }
             });
 
@@ -714,36 +930,42 @@ pub fn run() {
                 loop {
                     let all: HashSet<Provider> = Provider::ALL.into_iter().collect();
                     let mon_bg = mon_poll.clone();
-                    let app_bg = handle_poll.clone();
-                    let running = tauri::async_runtime::spawn_blocking(move || {
-                        let (notifs, running) = if let Ok(mut mon) = mon_bg.lock() {
-                            let n = mon.poll_readers(&all);
-                            emit_state(&app_bg, &mon);
-                            (n, mon.running_count())
-                        } else {
-                            (Vec::new(), 0)
-                        };
-                        send_notifications(&app_bg, notifs);
-                        running
+                    let res = tauri::async_runtime::spawn_blocking(move || {
+                        mon_bg.lock().ok().map(|mut mon| {
+                            let notifs = mon.poll_readers(&all);
+                            (mon.snapshot(), notifs, mon.running_count())
+                        })
                     })
                     .await
-                    .unwrap_or(0);
+                    .ok()
+                    .flatten();
+
+                    let running = if let Some((snap, notifs, running)) = res {
+                        emit_snapshot(&handle_poll, &snap);
+                        send_notifications(&handle_poll, notifs);
+                        running
+                    } else {
+                        0
+                    };
 
                     spawn_quota_syncs(handle_poll.clone(), mon_poll.clone(), ticks == 0);
 
                     ticks += 1;
                     if ticks % 4 == 0 {
-                        if let Ok(roots) = mon_poll.lock().map(|m| m.custom_root_paths()) {
-                            let labels = if let Ok(mut w) = watcher_poll.lock() {
-                                w.rebuild(&roots);
-                                Some(w.active_labels())
-                            } else {
-                                None
-                            };
-                            if let (Some(labels), Ok(mut mon)) = (labels, mon_poll.lock()) {
-                                mon.set_watch_labels(labels);
+                        let mon_w = mon_poll.clone();
+                        let watch_w = watcher_poll.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if let Ok(roots) = mon_w.lock().map(|m| m.custom_root_paths()) {
+                                let labels = watch_w.lock().ok().map(|mut w| {
+                                    w.rebuild(&roots);
+                                    w.active_labels()
+                                });
+                                if let (Some(labels), Ok(mut mon)) = (labels, mon_w.lock()) {
+                                    mon.set_watch_labels(labels);
+                                }
                             }
-                        }
+                        })
+                        .await;
                     }
 
                     let sleep_secs = if running > 0 { 8 } else { 30 };

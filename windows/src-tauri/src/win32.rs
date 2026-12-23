@@ -68,20 +68,115 @@ pub fn show_window_no_activate(window: &WebviewWindow) {
     let _ = window.show();
 }
 
-/// Attempts to bring an existing Windows application window (matched by title substring) to foreground.
+/// Resolves the full executable path for a Windows process ID.
 #[cfg(target_os = "windows")]
-pub fn focus_window_by_title(keywords: &[&str]) -> bool {
+fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let path = OsString::from_wide(&buf[..len as usize]);
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+/// Discovers bundled `codex.exe` binaries from all currently running official Codex/ChatGPT processes
+/// (works even when the app is minimized to tray or `codex.exe` is running windowless).
+/// Skips Store `WindowsApps` paths (which deny direct spawn).
+#[cfg(target_os = "windows")]
+pub fn find_running_codex_executables() -> Vec<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = OsString::from_wide(&entry.szExeFile[..end])
+                    .to_string_lossy()
+                    .to_lowercase();
+                if exe_name == "codex.exe" || exe_name == "chatgpt.exe" {
+                    if let Some(img) = process_image_path(entry.th32ProcessID) {
+                        let lower_full = img.to_string_lossy().replace('\\', "/").to_lowercase();
+                        if !lower_full.contains("/windowsapps/") {
+                            if exe_name == "codex.exe" {
+                                if img.is_file() && !found.contains(&img) {
+                                    found.push(img);
+                                }
+                            } else if let Some(dir) = img.parent() {
+                                for cand in [dir.join("resources").join("codex.exe"), dir.join("codex.exe")] {
+                                    if cand.is_file() && !found.contains(&cand) {
+                                        found.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    found
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn find_running_codex_executables() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+/// Brings an existing Windows application window to foreground, preferring executable name matches
+/// (skipping Store `WindowsApps` duplicates when a standalone window exists) and falling back to title substrings.
+#[cfg(target_os = "windows")]
+pub fn focus_window_by_process_or_title(process_names: &[&str], title_keywords: &[&str]) -> bool {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     struct SearchCtx<'a> {
-        keywords: &'a [&'a str],
-        found: Option<HWND>,
+        process_names: &'a [&'a str],
+        title_keywords: &'a [&'a str],
+        best_standalone: Option<HWND>,
+        best_process: Option<HWND>,
+        best_title: Option<HWND>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -100,23 +195,60 @@ pub fn focus_window_by_title(keywords: &[&str]) -> bool {
         let title = OsString::from_wide(&buf[..copied as usize])
             .to_string_lossy()
             .to_lowercase();
+        if title.contains("agent pulse") {
+            return 1;
+        }
+
         let ctx = &mut *(lparam as *mut SearchCtx);
-        if ctx.keywords.iter().any(|k| title.contains(&k.to_lowercase()))
-            && !title.contains("agent pulse")
+        if !ctx.process_names.is_empty() {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                if let Some(img) = process_image_path(pid) {
+                    let exe = img
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if ctx
+                        .process_names
+                        .iter()
+                        .any(|p| exe == p.to_lowercase())
+                    {
+                        let lower_full = img.to_string_lossy().replace('\\', "/").to_lowercase();
+                        if !lower_full.contains("/windowsapps/") {
+                            ctx.best_standalone = Some(hwnd);
+                            return 0;
+                        }
+                        if ctx.best_process.is_none() {
+                            ctx.best_process = Some(hwnd);
+                        }
+                    }
+                }
+            }
+        }
+        if ctx.best_title.is_none()
+            && ctx
+                .title_keywords
+                .iter()
+                .any(|k| title.contains(&k.to_lowercase()))
         {
-            ctx.found = Some(hwnd);
-            return 0;
+            ctx.best_title = Some(hwnd);
         }
         1
     }
 
     let mut ctx = SearchCtx {
-        keywords,
-        found: None,
+        process_names,
+        title_keywords,
+        best_standalone: None,
+        best_process: None,
+        best_title: None,
     };
     unsafe {
         EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
-        if let Some(hwnd) = ctx.found {
+        let target = ctx.best_standalone.or(ctx.best_process).or(ctx.best_title);
+        if let Some(hwnd) = target {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
@@ -128,8 +260,16 @@ pub fn focus_window_by_title(keywords: &[&str]) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn focus_window_by_title(_keywords: &[&str]) -> bool {
+pub fn focus_window_by_process_or_title(
+    _process_names: &[&str],
+    _title_keywords: &[&str],
+) -> bool {
     false
+}
+
+/// Attempts to bring an existing Windows application window (matched by title substring) to foreground.
+pub fn focus_window_by_title(keywords: &[&str]) -> bool {
+    focus_window_by_process_or_title(&[], keywords)
 }
 
 /// Opens a URI scheme (e.g. `codex://threads/<id>`, `orca://`, `antigravity://`) or local folder.

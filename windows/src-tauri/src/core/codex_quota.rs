@@ -1,3 +1,4 @@
+use crate::core::codex_reader::CodexDiscovery;
 use crate::core::forecast::Forecast;
 use crate::core::models::{now_secs, Provider, UsageSample, WindowKind};
 use base64::Engine as _;
@@ -18,7 +19,8 @@ pub struct CodexLogin {
 
 impl CodexLogin {
     pub fn inspect(home: &Path) -> Self {
-        let path = home.join(".codex").join("auth.json");
+        let (codex_home, _) = CodexDiscovery::primary_codex_home(home);
+        let path = codex_home.join("auth.json");
         match fs::metadata(&path) {
             Ok(meta) => {
                 let modified = meta
@@ -124,15 +126,43 @@ impl CodexQuota {
         })
     }
 
+    pub fn is_skipped_codex_binary(path: &Path) -> bool {
+        let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+        if lower.contains("/windowsapps/") {
+            return true;
+        }
+        // Skip third-party vendor CLI shims (e.g. `*-codex/bin/codex.cmd` launching `*-codex.exe`)
+        let is_shim = lower.ends_with(".cmd") || lower.ends_with(".bat");
+        if is_shim {
+            if let Ok(content) = fs::read_to_string(path) {
+                if content.len() <= 4096 && content.to_lowercase().contains("-codex.exe") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn find_executable(home: &Path) -> Option<PathBuf> {
+        Self::find_executable_with_hint(home, None)
+    }
+
+    pub fn find_executable_with_hint(home: &Path, cached_bin: Option<&Path>) -> Option<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
+
+        if let Some(env_bin) = std::env::var_os("AGENT_PULSE_CODEX_BIN") {
+            let p = PathBuf::from(env_bin);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Some(hint) = cached_bin {
+            candidates.push(hint.to_path_buf());
+        }
 
         #[cfg(target_os = "windows")]
         {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                candidates.push(PathBuf::from(&appdata).join("npm").join("codex.cmd"));
-                candidates.push(PathBuf::from(&appdata).join("npm").join("codex.exe"));
-            }
+            candidates.extend(crate::win32::find_running_codex_executables());
             if let Some(local) = std::env::var_os("LOCALAPPDATA") {
                 candidates.push(
                     PathBuf::from(&local)
@@ -148,12 +178,14 @@ impl CodexQuota {
                         .join("codex.exe"),
                 );
             }
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                candidates.push(PathBuf::from(&appdata).join("npm").join("codex.cmd"));
+                candidates.push(PathBuf::from(&appdata).join("npm").join("codex.exe"));
+            }
             candidates.push(home.join(".local").join("bin").join("codex.exe"));
             candidates.push(home.join(".cargo").join("bin").join("codex.exe"));
             for name in ["codex.exe", "codex.cmd"] {
-                if let Some(found) = which_in_path(name) {
-                    candidates.push(found);
-                }
+                candidates.extend(which_all_in_path(name));
             }
         }
 
@@ -166,18 +198,29 @@ impl CodexQuota {
             candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
             candidates.push(PathBuf::from("/usr/local/bin/codex"));
             candidates.push(home.join(".local/bin/codex"));
-            if let Some(found) = which_in_path("codex") {
-                candidates.push(found);
-            }
+            candidates.extend(which_all_in_path("codex"));
         }
 
-        candidates.into_iter().find(|p| p.is_file())
+        candidates
+            .into_iter()
+            .find(|p| p.is_file() && !Self::is_skipped_codex_binary(p))
     }
 
     pub fn fetch(home: &Path, timeout: Duration) -> Option<Self> {
-        let exe = Self::find_executable(home)?;
+        Self::fetch_with_hint(home, None, timeout).map(|(q, _)| q)
+    }
+
+    pub fn fetch_with_hint(
+        home: &Path,
+        cached_bin: Option<&Path>,
+        timeout: Duration,
+    ) -> Option<(Self, PathBuf)> {
+        let exe = Self::find_executable_with_hint(home, cached_bin)?;
+        let (codex_home, _) = CodexDiscovery::primary_codex_home(home);
         let mut cmd = build_hidden_command(&exe, &["app-server", "--stdio"]);
-        cmd.env("CODEX_HOME", home.join(".codex"))
+        cmd.env("CODEX_HOME", &codex_home)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENAI_BASE_URL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -241,7 +284,7 @@ impl CodexQuota {
         drop(stdin);
         let _ = child.kill();
         let _ = child.wait();
-        parsed
+        parsed.map(|q| (q, exe))
     }
 }
 
@@ -424,15 +467,18 @@ fn resets_close(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
     }
 }
 
+pub fn which_all_in_path(name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .filter(|candidate| candidate.is_file())
+        .collect()
+}
+
 pub fn which_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    which_all_in_path(name).into_iter().next()
 }
 
 /// Spawns a CLI command cleanly on Windows with CREATE_NO_WINDOW (preventing console flashing),
@@ -493,5 +539,19 @@ mod tests {
         assert!(q.account_key.is_some());
         assert_ne!(q.account_key.as_deref(), Some("acct_12345"));
         assert_eq!(q.samples.len(), 2);
+    }
+
+    #[test]
+    fn codex_quota_skips_windowsapps_and_wrapper_shims() {
+        assert!(CodexQuota::is_skipped_codex_binary(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0\app\resources\codex.exe"
+        )));
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("codex.cmd");
+        fs::write(&shim, "@echo off\n\"C:\\tools\\vendor-codex.exe\" %*\n").unwrap();
+        assert!(CodexQuota::is_skipped_codex_binary(&shim));
+        assert!(!CodexQuota::is_skipped_codex_binary(Path::new(
+            r"D:\software\codex-official\app\resources\codex.exe"
+        )));
     }
 }

@@ -32,6 +32,16 @@ impl CodexDiscovery {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    pub fn primary_codex_home(home: &Path) -> (PathBuf, bool) {
+        let official = home.join(".codex-official");
+        if official.is_dir()
+            && (official.join("sessions").is_dir() || official.join("auth.json").is_file())
+        {
+            return (official, true);
+        }
+        (home.join(".codex"), false)
+    }
+
     pub fn is_orca_path(path: &Path) -> bool {
         let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
         lower.contains("/appdata/roaming/orca/")
@@ -115,9 +125,10 @@ impl CodexDiscovery {
             });
         };
 
-        // 1. Primary default ~/.codex (%USERPROFILE%\.codex)
+        // 1. Primary default Codex home (prefers ~/.codex-official if present, otherwise ~/.codex)
+        let (primary_dir, is_official_override) = Self::primary_codex_home(home);
         append_if_new(
-            home.join(".codex"),
+            primary_dir,
             "Codex".into(),
             true,
             false,
@@ -170,19 +181,21 @@ impl CodexDiscovery {
             append_if_new(child, "Orca".into(), false, true, false, true);
         }
 
-        // 3. Ambient $CODEX_HOME
-        if let Some(env_path) = env_codex_home.map(str::trim).filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(env_path);
-            let is_orca = Self::is_orca_path(&p);
-            let label = if is_orca {
-                "Orca".to_string()
-            } else {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Codex")
-                    .to_string()
-            };
-            append_if_new(p, label, false, is_orca, false, true);
+        // 3. Ambient $CODEX_HOME (skip when isolated ~/.codex-official is active so official Codex stays clean)
+        if !is_official_override {
+            if let Some(env_path) = env_codex_home.map(str::trim).filter(|s| !s.is_empty()) {
+                let p = PathBuf::from(env_path);
+                let is_orca = Self::is_orca_path(&p);
+                let label = if is_orca {
+                    "Orca".to_string()
+                } else {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Codex")
+                        .to_string()
+                };
+                append_if_new(p, label, false, is_orca, false, true);
+            }
         }
 
         // 4. User custom directories (including WSL \\wsl$\... paths on Windows)
@@ -381,7 +394,10 @@ impl CodexReader {
         let mut sorted_runs: Vec<AgentRun> = runs.into_values().collect();
         sorted_runs.sort_by(|a, b| b.updated.total_cmp(&a.updated));
 
-        let primary_has_auth = self.home.join(".codex").join("auth.json").exists();
+        let primary_has_auth = CodexDiscovery::primary_codex_home(&self.home)
+            .0
+            .join("auth.json")
+            .exists();
         let mut samples = if !primary_samples.is_empty() || primary_has_auth {
             primary_samples
         } else {
@@ -1539,5 +1555,28 @@ mod tests {
         assert_eq!(run.status, RunStatus::Waiting);
         assert_eq!(run.detail, "等待你审批命令");
         assert_eq!(run.summary, "pnpm test");
+    }
+
+    #[test]
+    fn codex_discovery_prefers_official_home_and_isolates_ambient_env() {
+        let dir = tempdir().unwrap();
+        let official = dir.path().join(".codex-official");
+        let ambient = dir.path().join(".custom-codex-wrapper").join("codex-home");
+        fs::create_dir_all(official.join("sessions")).unwrap();
+        fs::create_dir_all(ambient.join("sessions")).unwrap();
+
+        let (primary, is_official) = CodexDiscovery::primary_codex_home(dir.path());
+        assert!(is_official);
+        assert_eq!(primary, official);
+
+        let roots = CodexDiscovery::discover_roots(
+            dir.path(),
+            &[],
+            Some(ambient.to_str().unwrap()),
+            false,
+        );
+        assert_eq!(roots.len(), 1);
+        assert!(roots[0].is_primary);
+        assert!(roots[0].path.ends_with(".codex-official"));
     }
 }

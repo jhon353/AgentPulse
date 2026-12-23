@@ -35,6 +35,7 @@ impl AgyUsage {
             candidates.push(self.home.join(".gemini/bin/agy.exe"));
             candidates.push(self.home.join(".agy/bin/agy.exe"));
             if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                candidates.push(PathBuf::from(&local).join("agy/bin/agy.exe"));
                 candidates.push(PathBuf::from(&local).join("Programs/Antigravity/agy.exe"));
                 candidates.push(PathBuf::from(&local).join("Antigravity/bin/agy.exe"));
             }
@@ -72,10 +73,12 @@ impl AgyUsage {
 
         let mut cmd = build_hidden_command(&exe, &["usage", "--json"]);
         cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .env("SSH_TTY", "headless")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // On Windows, setting SSH_TTY causes agy CLI >= 1.6 to skip desktop auth and fail with "Please sign in".
+        #[cfg(not(target_os = "windows"))]
+        cmd.env("SSH_TTY", "headless");
 
         let Ok(mut child) = cmd.spawn() else {
             return AgyResult {

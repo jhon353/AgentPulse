@@ -45,6 +45,8 @@ pub struct PersistedSettings {
     pub manual_samples: Vec<UsageSample>,
     pub codex_usage_history: HashMap<String, Vec<UsageSample>>,
     pub capsule_position: Option<(i32, i32)>,
+    #[serde(default)]
+    pub cached_codex_bin: Option<String>,
 }
 
 impl Default for PersistedSettings {
@@ -60,6 +62,7 @@ impl Default for PersistedSettings {
             manual_samples: Vec::new(),
             codex_usage_history: HashMap::new(),
             capsule_position: None,
+            cached_codex_bin: None,
         }
     }
 }
@@ -231,6 +234,14 @@ impl Monitor {
         }
     }
 
+    pub fn cached_codex_bin(&self) -> Option<PathBuf> {
+        self.settings
+            .cached_codex_bin
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
     pub fn capsule_position(&self) -> Option<(i32, i32)> {
         self.settings.capsule_position
     }
@@ -282,10 +293,19 @@ impl Monitor {
         }
     }
 
-    pub fn apply_codex_quota(&mut self, requested: CodexLogin, result: Option<CodexQuota>) -> Vec<PendingNotification> {
+    pub fn apply_codex_quota(
+        &mut self,
+        requested: CodexLogin,
+        result: Option<(CodexQuota, PathBuf)>,
+    ) -> Vec<PendingNotification> {
         self.codex_busy = false;
         let now = now_secs();
-        if let Some(quota) = result {
+        if let Some((quota, exe)) = result {
+            let exe_str = exe.to_string_lossy().to_string();
+            let bin_changed = self.settings.cached_codex_bin.as_deref() != Some(exe_str.as_str());
+            if bin_changed {
+                self.settings.cached_codex_bin = Some(exe_str);
+            }
             if self.codex_usage.accept(&quota, &requested, now) {
                 self.settings.codex_usage_history = self.codex_usage.saved_history().clone();
                 self.save_settings();
@@ -294,6 +314,8 @@ impl Monitor {
                 } else {
                     "已同步当前账号额度".into()
                 };
+            } else if bin_changed {
+                self.save_settings();
             }
         } else {
             self.codex_note = if self.codex_usage.synced {
@@ -464,9 +486,15 @@ impl Monitor {
         match run.provider {
             Provider::Codex => {
                 if run.client == "Orca" {
-                    if !win32::focus_window_by_title(&["Orca"]) {
+                    if !win32::focus_window_by_process_or_title(&["Orca.exe"], &["Orca"]) {
                         win32::open_target("orca://");
                     }
+                    return;
+                }
+                if win32::focus_window_by_process_or_title(
+                    &["Codex.exe", "ChatGPT.exe"],
+                    &["Codex", "ChatGPT", "Windows Terminal"],
+                ) {
                     return;
                 }
                 let raw_id = run.id.strip_prefix("codex:").unwrap_or(&run.id);
@@ -480,12 +508,11 @@ impl Monitor {
                         return;
                     }
                 }
-                if !win32::focus_window_by_title(&["Codex", "ChatGPT", "Windows Terminal"]) {
-                    win32::open_target("codex://");
-                }
+                win32::open_target("codex://");
             }
             Provider::Antigravity => {
-                if !win32::focus_window_by_title(&["Antigravity"]) {
+                if !win32::focus_window_by_process_or_title(&["Antigravity.exe"], &["Antigravity"])
+                {
                     win32::open_target("antigravity://");
                 }
             }
@@ -564,10 +591,10 @@ impl Monitor {
                 Some("该目录未包含可读的 sessions 文件夹，请选择 Codex 数据目录（或其 sessions 子目录）。".into());
             return false;
         };
-        let default_root = self.home.join(".codex");
+        let (default_root, _) = CodexDiscovery::primary_codex_home(&self.home);
         let norm_key = normalized.to_string_lossy().to_lowercase();
         if norm_key == default_root.to_string_lossy().to_lowercase() {
-            self.codex_root_error = Some("默认 .codex 目录已在监控中，无需重复添加。".into());
+            self.codex_root_error = Some("默认 Codex 目录已在监控中，无需重复添加。".into());
             return false;
         }
         if self
@@ -951,10 +978,35 @@ fn save_agy_history(dir: &PathBuf, history: &HashMap<String, Vec<UsageSample>>) 
 
 pub fn run_cli_diagnostics(codex_only: bool) -> i32 {
     let home = CodexDiscovery::default_home();
+    let store_dir = directories::ProjectDirs::from("local", "AgentPulse", "AgentPulse")
+        .map(|p| p.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| home.join(".agentpulse"));
+    let settings = load_settings(&store_dir);
+    let cached_bin = settings
+        .cached_codex_bin
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let (codex_home, is_official) = CodexDiscovery::primary_codex_home(&home);
+    let codex_bin = CodexQuota::find_executable_with_hint(&home, cached_bin.as_deref());
+    println!(
+        "Codex home: {} (official={})",
+        codex_home.display(),
+        is_official
+    );
+    println!(
+        "Codex CLI: {}",
+        codex_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into())
+    );
     let login = CodexLogin::inspect(&home);
     let mut state = CodexUsageState::new(login.clone(), HashMap::new());
     let now = now_secs();
-    if let Some(quota) = CodexQuota::fetch(&home, Duration::from_secs(15)) {
+    if let Some((quota, _)) =
+        CodexQuota::fetch_with_hint(&home, cached_bin.as_deref(), Duration::from_secs(15))
+    {
         state.accept(&quota, &login, now);
         println!("Codex account identified: {}", state.account_key.is_some());
         let five_hour = Forecast::compute(&state.samples, Provider::Codex, WindowKind::FiveHour, now);
