@@ -18,12 +18,19 @@ Package.resolved
 # Release & packaging outputs
 dist/
 dist-mac/
+windows-dist/
 *.app/
 *.dmg
 *.zip
 *.tar.gz
 *.sha256
 SHA256SUMS.txt
+
+# Windows (Tauri / Node / Rust) build artifacts
+windows/node_modules/
+windows/dist/
+windows/src-tauri/target/
+windows/src-tauri/gen/
 
 # macOS & editor noise
 .DS_Store

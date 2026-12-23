@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for Agent Pulse Windows capsule and main workspace",
+  "windows": ["capsule", "main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-set-always-on-top",
+    "core:event:default",
+    "dialog:allow-open",
+    "notification:default",
+    "autostart:default",
+    "clipboard-manager:allow-write-text",
+    "opener:default"
+  ]
+}

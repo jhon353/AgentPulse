@@ -1,0 +1,93 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: #1f2535;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.ap-bg {
+  background:
+    radial-gradient(circle at 92% 4%, rgba(218, 230, 255, 0.45), transparent 48%),
+    linear-gradient(135deg, #f7f9fc 0%, #f0f2f8 52%, #f6f6fa 100%);
+}
+
+.ap-surface {
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.98);
+  box-shadow:
+    0 4px 12px rgba(63, 73, 114, 0.075),
+    0 1px 2px rgba(63, 73, 114, 0.045);
+}
+
+.ap-surface-lift {
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid rgba(255, 255, 255, 1);
+  box-shadow:
+    0 8px 18px rgba(63, 73, 114, 0.13),
+    0 1px 2px rgba(63, 73, 114, 0.05);
+}
+
+.ap-capsule-shell {
+  box-shadow:
+    0 8px 22px rgba(15, 23, 42, 0.24),
+    0 2px 6px rgba(15, 23, 42, 0.12);
+}
+
+.ap-capsule-drawer {
+  box-shadow:
+    0 16px 36px rgba(15, 23, 42, 0.28),
+    0 4px 10px rgba(15, 23, 42, 0.14);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes apWave {
+  0%, 100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.ap-wave-bar {
+  transform-origin: center;
+  animation: apWave 0.96s ease-in-out infinite;
+}
+
+@keyframes apBreathe {
+  0%, 100% {
+    transform: scale(0.94) rotate(-13deg);
+  }
+  50% {
+    transform: scale(1.06) rotate(13deg);
+  }
+}
+
+.ap-breathe {
+  animation: apBreathe 6.4s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ap-wave-bar,
+  .ap-breathe {
+    animation: none !important;
+  }
+}

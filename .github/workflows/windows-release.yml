@@ -1,0 +1,93 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.3.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows Release (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: windows/src-tauri
+
+      - name: Install frontend dependencies
+        working-directory: windows
+        run: npm ci
+
+      - name: Run Rust unit tests
+        working-directory: windows/src-tauri
+        run: cargo test
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        working-directory: windows
+        run: npm run tauri build
+
+      - name: Package portable ZIP & checksums
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}".TrimStart("v")
+          } else {
+            "${{ github.ref_name }}".TrimStart("v")
+          }
+          $outDir = "windows-dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Get-ChildItem "windows/src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
+            Copy-Item $_.FullName "$outDir/AgentPulse-v$ver-windows-x64-setup.exe"
+          }
+          Get-ChildItem "windows/src-tauri/target/release/bundle/msi/*.msi" | ForEach-Object {
+            Copy-Item $_.FullName "$outDir/AgentPulse-v$ver-windows-x64.msi"
+          }
+
+          $exe = "windows/src-tauri/target/release/agent-pulse-windows.exe"
+          if (Test-Path $exe) {
+            Compress-Archive -Path $exe -DestinationPath "$outDir/AgentPulse-v$ver-windows-x64-portable.zip" -Force
+          }
+
+          Get-ChildItem $outDir -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Out-File -Encoding ascii "$outDir/SHA256SUMS-windows.txt"
+
+          Get-ChildItem $outDir
+
+      - name: Upload build artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-pulse-windows-x64
+          path: windows-dist/*
+
+      - name: Upload Windows Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+          files: |
+            windows-dist/*
