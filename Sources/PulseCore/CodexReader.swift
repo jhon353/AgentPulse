@@ -158,6 +158,7 @@ public final class CodexReader {
     private var extraRoots: [URL]
     private var sessions: [URL: Rollout] = [:]
     private var titleCaches: [URL: (modified: Date, titles: [String: String])] = [:]
+    private let orcaTitles: OrcaSessionTitleIndex
 
     public init(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -166,6 +167,7 @@ public final class CodexReader {
     ) {
         self.home = home.standardizedFileURL
         self.extraRoots = extraRoots
+        self.orcaTitles = OrcaSessionTitleIndex(home: self.home)
         if let envCodexHome {
             self.envCodexHome = envCodexHome
         } else if home.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL {
@@ -207,6 +209,7 @@ public final class CodexReader {
         for root in roots {
             refreshTitles(for: root.url)
         }
+        orcaTitles.refresh()
 
         var next: [URL: Rollout] = [:]
         var runs: [String: AgentRun] = [:]
@@ -225,8 +228,10 @@ public final class CodexReader {
                 }
                 next[file.url] = log
                 guard !log.internalThread else { return }
-                let title = titleCaches[file.root.url]?.titles[log.id]
-                let client = (file.root.isOrca || log.isOrcaOriginator) ? "Orca" : ""
+                let indexTitle = titleCaches[file.root.url]?.titles[log.id]
+                let orcaTitle = orcaTitles.codexTitle(for: log.id)
+                let client = (file.root.isOrca || log.isOrcaOriginator || orcaTitle != nil) ? "Orca" : ""
+                let title = (client == "Orca") ? (orcaTitle ?? indexTitle) : (indexTitle ?? orcaTitle)
                 if let run = log.run(named: title, client: client, now: now), run.updated >= cutoff,
                    run.updated <= now.addingTimeInterval(60) {
                     if let existing = runs[run.id] {
@@ -856,8 +861,33 @@ private final class Rollout {
     }
 
     static func title(_ text: String) -> String? {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, !value.hasPrefix("<"), !value.hasPrefix("# AGENTS.md") else { return nil }
+
+        // Orca prepends carried-over conversation context when switching providers mid-chat.
+        if value.hasPrefix("[Conversation context carried over")
+            || value.range(of: "[End of prior conversation context.", options: .caseInsensitive) != nil {
+            if let endMarker = value.range(of: "[End of prior conversation context.", options: .caseInsensitive),
+               let closingBracket = value[endMarker.upperBound...].firstIndex(of: "]") {
+                value = String(value[value.index(after: closingBracket)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if value.hasPrefix("[Conversation context carried over") {
+                return nil
+            }
+        }
+
+        // Strip leading attachment placeholders such as "[Image #1] ".
+        while value.hasPrefix("[Image #"),
+              let closingBracket = value.firstIndex(of: "]") {
+            let inside = value[value.index(value.startIndex, offsetBy: 8)..<closingBracket]
+            guard !inside.isEmpty, inside.allSatisfy(\.isNumber) else { break }
+            value = String(value[value.index(after: closingBracket)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard !value.isEmpty, !value.hasPrefix("<"), !value.hasPrefix("# AGENTS.md"), !value.hasPrefix("[Orca:") else {
+            return nil
+        }
         let prompt = value.components(separatedBy: "## My request for Codex:").last ?? value
         let short = prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return short.isEmpty ? nil : String(short.prefix(72))

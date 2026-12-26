@@ -63,12 +63,15 @@ public enum AntigravityDiscovery {
 public final class AntigravityReader {
     private let home: URL
     private var cachedTails: [String: TailInfo] = [:]
+    private let orcaTitles: OrcaSessionTitleIndex
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.home = home
+        self.orcaTitles = OrcaSessionTitleIndex(home: home)
     }
 
     public func read(now: Date = Date()) -> SourceSnapshot {
+        orcaTitles.refresh()
         let roots = AntigravityDiscovery.discoverRoots(home: home)
         guard !roots.isEmpty else {
             return SourceSnapshot(note: "未找到 Antigravity 本机会话索引")
@@ -264,11 +267,22 @@ public final class AntigravityReader {
                 count: count, last: last, previous: previous
             )
             let folder = Self.localWorkspace(text(2))
-            let title = text(1).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let dbTitle = text(1).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let orcaTitle = orcaTitles.antigravityTitle(for: id)
+            let resolvedTitle: String
+            if sourceRoot.isOrca, let orcaTitle, !orcaTitle.isEmpty {
+                resolvedTitle = orcaTitle
+            } else if !dbTitle.isEmpty, !dbTitle.hasPrefix("[Conversation context carried over") {
+                resolvedTitle = dbTitle
+            } else if let orcaTitle, !orcaTitle.isEmpty {
+                resolvedTitle = orcaTitle
+            } else {
+                resolvedTitle = "Antigravity 会话"
+            }
             let model = last?.model ?? previous?.model ?? tail?.contextModel ?? ""
             runs.append(AgentRun(
                 id: "antigravity:\(id)", provider: .antigravity,
-                title: title.isEmpty ? "Antigravity 会话" : title,
+                title: resolvedTitle,
                 project: folder?.lastPathComponent ?? "Antigravity",
                 status: state.status, detail: state.detail,
                 started: start.timeIntervalSince1970 > 0 && start <= effectiveDate ? start : effectiveDate,
