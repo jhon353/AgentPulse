@@ -1,50 +1,210 @@
 import Foundation
 import SQLite3
 
+public struct AntigravityRoot: Identifiable, Hashable, Sendable {
+    public let url: URL
+    public let client: String
+    public let isPrimary: Bool
+    public let isOrca: Bool
+
+    public var id: String { url.standardizedFileURL.path }
+
+    public init(url: URL, client: String = "", isPrimary: Bool = false, isOrca: Bool = false) {
+        self.url = url.standardizedFileURL
+        self.client = client
+        self.isPrimary = isPrimary
+        self.isOrca = isOrca
+    }
+}
+
+public enum AntigravityDiscovery {
+    public static func orcaSessionParents(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+        [
+            home.appendingPathComponent("Library/Application Support/orca/agy-sessions", isDirectory: true),
+            home.appendingPathComponent(".local/share/orca/agy-sessions", isDirectory: true)
+        ]
+    }
+
+    public static func discoverRoots(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [AntigravityRoot] {
+        let fm = FileManager.default
+        var roots: [AntigravityRoot] = []
+        var seen = Set<String>()
+
+        func appendIfExists(_ url: URL, client: String, isPrimary: Bool, isOrca: Bool) {
+            let normalized = url.standardizedFileURL
+            let resolved = normalized.resolvingSymlinksInPath().path
+            guard seen.insert(resolved).inserted else { return }
+            let db = normalized.appendingPathComponent("conversation_summaries.db")
+            guard fm.fileExists(atPath: db.path) else { return }
+            roots.append(AntigravityRoot(url: normalized, client: client, isPrimary: isPrimary, isOrca: isOrca))
+        }
+
+        appendIfExists(home.appendingPathComponent(".gemini/antigravity", isDirectory: true), client: "", isPrimary: true, isOrca: false)
+        appendIfExists(home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true), client: "", isPrimary: false, isOrca: false)
+
+        for parent in orcaSessionParents(home: home) {
+            guard let children = try? fm.contentsOfDirectory(
+                at: parent,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                appendIfExists(child, client: "Orca", isPrimary: false, isOrca: true)
+            }
+        }
+
+        return roots
+    }
+}
+
 /// Reads only the local session index and the metadata of each latest step.
 /// Keep one instance per serial polling queue so unchanged steps can be reused.
 public final class AntigravityReader {
-    private let root: URL
+    private let home: URL
     private var cachedTails: [String: TailInfo] = [:]
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
-        root = home.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        self.home = home
     }
 
     public func read(now: Date = Date()) -> SourceSnapshot {
-        let index = root.appendingPathComponent("conversation_summaries.db")
-        let files = FileManager.default
-        guard files.fileExists(atPath: index.path) else {
+        let roots = AntigravityDiscovery.discoverRoots(home: home)
+        guard !roots.isEmpty else {
             return SourceSnapshot(note: "未找到 Antigravity 本机会话索引")
         }
 
+        var byID: [String: AgentRun] = [:]
+        var seenTailKeys = Set<String>()
+        var readableCount = 0
+        var lastErrorNote = ""
+
+        for sourceRoot in roots {
+            switch readRoot(sourceRoot, now: now, seenTailKeys: &seenTailKeys) {
+            case .success(let runs):
+                readableCount += 1
+                for run in runs {
+                    if let existing = byID[run.id] {
+                        byID[run.id] = Self.preferRun(existing, run)
+                    } else {
+                        byID[run.id] = run
+                    }
+                }
+            case .failure(let note):
+                if lastErrorNote.isEmpty { lastErrorNote = note }
+            }
+        }
+
+        guard readableCount > 0 else {
+            return SourceSnapshot(note: lastErrorNote.isEmpty ? "无法读取 Antigravity 本机会话索引" : lastErrorNote)
+        }
+
+        cachedTails = cachedTails.filter { seenTailKeys.contains($0.key) }
+        let ordered = byID.values.sorted {
+            let ta = $0.status == .running ? $0.started : $0.updated
+            let tb = $1.status == .running ? $1.started : $1.updated
+            return ta == tb ? $0.id < $1.id : ta > tb
+        }
+        return SourceSnapshot(runs: ordered, note: ordered.isEmpty ? "近 7 天暂无可读取的会话" : "")
+    }
+
+    private enum RootReadResult {
+        case success([AgentRun])
+        case failure(String)
+    }
+
+    private static func preferRun(_ lhs: AgentRun, _ rhs: AgentRun) -> AgentRun {
+        func rank(_ status: RunStatus) -> Int {
+            switch status {
+            case .running: 4
+            case .waiting: 3
+            case .completed: 2
+            case .stopped: 2
+            case .unknown: 1
+            }
+        }
+        let delta = rhs.updated.timeIntervalSince(lhs.updated)
+        if abs(delta) > 2 {
+            // Prefer the fresher snapshot unless it is unknown while the other has a concrete active status.
+            if delta > 0 {
+                if rhs.status == .unknown && lhs.status != .unknown && lhs.updated.addingTimeInterval(30) >= rhs.updated {
+                    return lhs
+                }
+                return rhs
+            } else {
+                if lhs.status == .unknown && rhs.status != .unknown && rhs.updated.addingTimeInterval(30) >= lhs.updated {
+                    return rhs
+                }
+                return lhs
+            }
+        }
+        if rank(rhs.status) != rank(lhs.status) {
+            return rank(rhs.status) > rank(lhs.status) ? rhs : lhs
+        }
+        if lhs.client != rhs.client {
+            return rhs.client == "Orca" ? rhs : lhs
+        }
+        if lhs.summary.isEmpty != rhs.summary.isEmpty {
+            return rhs.summary.isEmpty ? lhs : rhs
+        }
+        return lhs
+    }
+
+    private func readRoot(_ sourceRoot: AntigravityRoot, now: Date, seenTailKeys: inout Set<String>) -> RootReadResult {
+        let index = sourceRoot.url.appendingPathComponent("conversation_summaries.db")
+        let files = FileManager.default
+        guard files.fileExists(atPath: index.path) else {
+            return .failure("未找到 Antigravity 本机会话索引")
+        }
+
         // A closed WAL-mode database has no sidecar files. Avoid creating any.
-        // While the app is writing (WAL or rollback journal), use regular read-only mode.
+        // While the app is writing (WAL or rollback journal), use regular read-only mode,
+        // falling back to immutable if WAL sidecars closed concurrently.
         let hasWAL = files.fileExists(atPath: index.path + "-wal")
         let hasSHM = files.fileExists(atPath: index.path + "-shm")
         let hasJournal = files.fileExists(atPath: index.path + "-journal")
-        let uri = index.absoluteString + ((hasWAL && hasSHM) || hasJournal ? "?mode=ro" : "?mode=ro&immutable=1")
+        let useMutableRO = (hasWAL && hasSHM) || hasJournal
+        let primaryURI = index.absoluteString + (useMutableRO ? "?mode=ro" : "?mode=ro&immutable=1")
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
-            return SourceSnapshot(note: "无法读取 Antigravity 本机会话索引")
+        var openRC = sqlite3_open_v2(primaryURI, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+        if openRC != SQLITE_OK && useMutableRO {
+            if db != nil {
+                sqlite3_close(db)
+                db = nil
+            }
+            openRC = sqlite3_open_v2(index.absoluteString + "?mode=ro&immutable=1", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+        }
+        guard openRC == SQLITE_OK else {
+            return .failure("无法读取 Antigravity 本机会话索引")
         }
         sqlite3_busy_timeout(db, 80)
         let query = """
-            SELECT conversation_id, substr(title, 1, 140), workspace_uris, status,
-                   strftime('%s',last_user_input_time), strftime('%s',last_modified_time),
-                   step_count, not_fully_idle, killed
-              FROM conversation_summaries
-             WHERE nesting_depth = 0 AND coalesce(parent_conversation_id,'') = ''
-             ORDER BY last_modified_time DESC LIMIT 80
+            SELECT s.conversation_id, substr(s.title, 1, 140), s.workspace_uris, s.status,
+                   strftime('%s', s.last_user_input_time), strftime('%s', s.last_modified_time),
+                   s.step_count, s.not_fully_idle, s.killed,
+                   (SELECT count(*) FROM conversation_summaries c
+                     WHERE c.parent_conversation_id = s.conversation_id
+                       AND c.killed = 0
+                       AND (c.status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_STREAMING')
+                            OR c.not_fully_idle != 0)),
+                   (SELECT max(CAST(strftime('%s', c.last_modified_time) AS INTEGER)) FROM conversation_summaries c
+                     WHERE c.parent_conversation_id = s.conversation_id
+                       AND c.killed = 0)
+              FROM conversation_summaries s
+             WHERE s.nesting_depth = 0 AND coalesce(s.parent_conversation_id, '') = ''
+             ORDER BY max(coalesce(CAST(strftime('%s', s.last_modified_time) AS INTEGER), 0),
+                          coalesce((SELECT max(CAST(strftime('%s', c.last_modified_time) AS INTEGER))
+                                      FROM conversation_summaries c
+                                     WHERE c.parent_conversation_id = s.conversation_id AND c.killed = 0), 0)) DESC
+             LIMIT 80
             """
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
-            return SourceSnapshot(note: "Antigravity 会话索引暂时不可用或格式不兼容")
+            return .failure("Antigravity 会话索引暂时不可用或格式不兼容")
         }
         var runs: [AgentRun] = []
-        var seen = Set<String>()
         func text(_ column: Int32) -> String {
             sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
         }
@@ -52,19 +212,40 @@ public final class AntigravityReader {
         while result == SQLITE_ROW {
             defer { result = sqlite3_step(statement) }
             let id = text(0)
-            let dbDate = Date(timeIntervalSince1970: sqlite3_column_double(statement, 5))
             guard UUID(uuidString: id) != nil else { continue }
-            let dbAge = now.timeIntervalSince(dbDate)
+            let rawStatus = text(3)
+            let dbDate = Date(timeIntervalSince1970: sqlite3_column_double(statement, 5))
+            let runningChildren = Int(sqlite3_column_int64(statement, 9))
+            let latestChildEpoch = sqlite3_column_type(statement, 10) == SQLITE_NULL ? 0.0 : sqlite3_column_double(statement, 10)
+            let latestChildDate = latestChildEpoch > 0 ? Date(timeIntervalSince1970: latestChildEpoch) : nil
+            let freshestDBDate = latestChildDate.map { max(dbDate, $0) } ?? dbDate
+            let dbAge = now.timeIntervalSince(freshestDBDate)
             guard (-60...604800).contains(dbAge) else { continue }
-            seen.insert(id)
+
+            // Orca session directories seed historical summaries with empty status and no local brain folder.
+            if sourceRoot.isOrca && rawStatus.isEmpty && runningChildren == 0 {
+                let localBrain = sourceRoot.url.appendingPathComponent("brain/\(id)")
+                if !files.fileExists(atPath: localBrain.path) { continue }
+            }
+
+            let tailKey = "\(sourceRoot.id)#\(id)"
+            seenTailKeys.insert(tailKey)
             let start = Date(timeIntervalSince1970: sqlite3_column_double(statement, 4))
             let count = Int(sqlite3_column_int64(statement, 6))
-            let tail = latestTail(id: id)
-            let effectiveDate: Date
+            let busy = sqlite3_column_int(statement, 7) != 0
+            let killed = sqlite3_column_int(statement, 8) != 0
+            let tail = latestTail(id: id, root: sourceRoot.url, cacheKey: tailKey)
+            var effectiveDate: Date
             if let modified = tail?.modified, modified > dbDate, modified <= now.addingTimeInterval(60) {
                 effectiveDate = modified
             } else {
                 effectiveDate = dbDate
+            }
+            if (busy || runningChildren > 0),
+               let childDate = latestChildDate,
+               childDate > effectiveDate,
+               childDate <= now.addingTimeInterval(60) {
+                effectiveDate = childDate
             }
             let age = now.timeIntervalSince(effectiveDate)
             let stallAge: TimeInterval
@@ -78,9 +259,8 @@ public final class AntigravityReader {
             let last = tail?.steps.last
             let previous = (tail?.steps.count ?? 0) >= 2 ? tail?.steps[tail!.steps.count - 2] : nil
             let state = Self.state(
-                status: text(3), age: age, stallAge: stallAge,
-                busy: sqlite3_column_int(statement, 7) != 0,
-                killed: sqlite3_column_int(statement, 8) != 0,
+                status: rawStatus, age: age, stallAge: stallAge,
+                busy: busy, killed: killed, runningChildren: runningChildren,
                 count: count, last: last, previous: previous
             )
             let folder = Self.localWorkspace(text(2))
@@ -93,14 +273,13 @@ public final class AntigravityReader {
                 status: state.status, detail: state.detail,
                 started: start.timeIntervalSince1970 > 0 && start <= effectiveDate ? start : effectiveDate,
                 updated: effectiveDate, model: model, folder: folder?.path, inferred: state.inferred,
-                summary: state.summary, contextUsage: tail?.contextUsage
+                summary: state.summary, client: sourceRoot.client, contextUsage: tail?.contextUsage
             ))
         }
         guard result == SQLITE_DONE else {
-            return SourceSnapshot(note: "暂时无法读取 Antigravity 会话，稍后重试")
+            return .failure("暂时无法读取 Antigravity 会话，稍后重试")
         }
-        cachedTails = cachedTails.filter { seen.contains($0.key) }
-        return SourceSnapshot(runs: runs, note: runs.isEmpty ? "近 7 天暂无可读取的会话" : "")
+        return .success(runs)
     }
 
     private static func localWorkspace(_ json: String) -> URL? {
@@ -226,12 +405,12 @@ public final class AntigravityReader {
         return observedTokens > 512_000 ? 1_000_000 : 512_000
     }
 
-    private func latestTail(id: String) -> TailInfo? {
+    private func latestTail(id: String, root: URL, cacheKey: String) -> TailInfo? {
         let url = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
         guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink != true,
               let modified = values.contentModificationDate, let size = values.fileSize, size > 0 else { return nil }
-        if let prior = cachedTails[id], prior.modified == modified && prior.size == size {
+        if let prior = cachedTails[cacheKey], prior.modified == modified && prior.size == size {
             return prior
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
@@ -248,7 +427,7 @@ public final class AntigravityReader {
         let decoder = JSONDecoder()
         guard let lastStep = try? decoder.decode(Step.self, from: slice[start...]) else {
             let empty = TailInfo(modified: modified, size: size, steps: [], contextUsage: nil, contextModel: nil)
-            cachedTails[id] = empty
+            cachedTails[cacheKey] = empty
             return empty
         }
         var steps: [Step] = []
@@ -323,7 +502,7 @@ public final class AntigravityReader {
         }
 
         let info = TailInfo(modified: modified, size: size, steps: steps, contextUsage: contextUsage, contextModel: contextModel)
-        cachedTails[id] = info
+        cachedTails[cacheKey] = info
         return info
     }
 
@@ -458,7 +637,7 @@ public final class AntigravityReader {
     }
 
     private static func state(status: String, age: TimeInterval, stallAge: TimeInterval, busy: Bool, killed: Bool,
-                              count: Int, last: Step?, previous: Step?) -> ResolvedState {
+                              runningChildren: Int = 0, count: Int, last: Step?, previous: Step?) -> ResolvedState {
         if killed { return ResolvedState(status: .stopped, detail: "会话已终止", inferred: false, summary: "") }
         if isWaitingDBStatus(status) {
             if age > 3600 { return ResolvedState(status: .unknown, detail: "等待状态长时间未更新", inferred: true, summary: "") }
@@ -485,6 +664,10 @@ public final class AntigravityReader {
             let summary = last?.content.map { SummaryText.excerpt($0) } ?? ""
             return ResolvedState(status: .completed, detail: "本轮已完成", inferred: false, summary: summary)
         case "CASCADE_RUN_STATUS_IDLE":
+            if runningChildren > 0 && age <= 900 {
+                let detail = runningChildren == 1 ? "子智能体执行中" : "\(runningChildren) 个子智能体执行中"
+                return ResolvedState(status: .running, detail: detail, inferred: false, summary: "")
+            }
             if busy {
                 if let waiting = waitingFromTranscript(last: last, previous: previous, activeStatus: true, stallAge: stallAge) {
                     if age > 3600 { return ResolvedState(status: .unknown, detail: "等待状态长时间未更新", inferred: true, summary: "") }

@@ -47,16 +47,18 @@ extension AgentRun {
     }
 
     var openActionTitle: String {
+        if client == "Orca" { return "切换到 Orca" }
         switch provider {
-        case .codex: client == "Orca" ? "切换到 Orca" : "打开 Codex 会话"
-        case .antigravity: "切换到 Antigravity"
+        case .codex: return "打开 Codex 会话"
+        case .antigravity: return "切换到 Antigravity"
         }
     }
 
     var openActionHelp: String {
+        if client == "Orca" { return "切换到 Orca 查看该会话" }
         switch provider {
-        case .codex: client == "Orca" ? "切换到 Orca 查看该会话" : "在 Codex 中打开该会话"
-        case .antigravity: "切换到 Antigravity"
+        case .codex: return "在 Codex 中打开该会话"
+        case .antigravity: return "切换到 Antigravity"
         }
     }
 
@@ -73,9 +75,13 @@ extension AgentRun {
     func contextCompactHelp(threshold: Int) -> String {
         let cmd = provider.compactCommand
         let target: String
-        switch provider {
-        case .codex: target = client == "Orca" ? "切回 Orca 窗口" : "打开 Codex 会话"
-        case .antigravity: target = "切回 Antigravity 窗口"
+        if client == "Orca" {
+            target = "切回 Orca 窗口"
+        } else {
+            switch provider {
+            case .codex: target = "打开 Codex 会话"
+            case .antigravity: target = "切回 Antigravity 窗口"
+            }
         }
         guard let usage = contextUsage, usage.maxTokens > 0 else {
             return "点击复制 \(cmd) 并\(target)"
@@ -251,23 +257,23 @@ final class Monitor: ObservableObject {
         if run.status == .completed {
             acknowledge([run])
         }
+        if run.client == "Orca" {
+            let orcaURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.stablyai.orca")
+                ?? URL(fileURLWithPath: "/Applications/Orca.app")
+            if FileManager.default.fileExists(atPath: orcaURL.path) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.openApplication(at: orcaURL, configuration: config)
+                return
+            }
+            if let url = URL(string: "orca://"),
+               NSWorkspace.shared.urlForApplication(toOpen: url) != nil {
+                NSWorkspace.shared.open(url)
+                return
+            }
+        }
         switch run.provider {
         case .codex:
-            if run.client == "Orca" {
-                let orcaURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.stablyai.orca")
-                    ?? URL(fileURLWithPath: "/Applications/Orca.app")
-                if FileManager.default.fileExists(atPath: orcaURL.path) {
-                    let config = NSWorkspace.OpenConfiguration()
-                    config.activates = true
-                    NSWorkspace.shared.openApplication(at: orcaURL, configuration: config)
-                    return
-                }
-                if let url = URL(string: "orca://"),
-                   NSWorkspace.shared.urlForApplication(toOpen: url) != nil {
-                    NSWorkspace.shared.open(url)
-                    return
-                }
-            }
             let rawID = run.id.hasPrefix("codex:") ? String(run.id.dropFirst("codex:".count)) : run.id
             if !demo, !rawID.isEmpty,
                rawID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),

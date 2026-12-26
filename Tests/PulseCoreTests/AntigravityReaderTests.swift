@@ -219,6 +219,59 @@ final class AntigravityReaderTests: XCTestCase {
         XCTAssertFalse(postCtx.recentlyCompacted)
     }
 
+    func testDiscoversOrcaAgySessionsAndAggregatesRunningSubagents() throws {
+        let orcaSession = home.appendingPathComponent("Library/Application Support/orca/agy-sessions/eb4bd32b9f3f1dbd5ed28ab58d8d8785")
+        try FileManager.default.createDirectory(at: orcaSession, withIntermediateDirectories: true)
+        var orcaDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(orcaSession.appendingPathComponent("conversation_summaries.db").path, &orcaDB), SQLITE_OK)
+        defer { if orcaDB != nil { sqlite3_close(orcaDB) } }
+
+        let parentID = UUID().uuidString
+        let childID1 = UUID().uuidString
+        let childID2 = UUID().uuidString
+        let seededID = UUID().uuidString
+        let sql = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
+                status TEXT DEFAULT 'CASCADE_RUN_STATUS_IDLE',
+                last_user_input_time DATETIME DEFAULT '2027-01-15 07:20:00+00:00',
+                last_modified_time DATETIME DEFAULT '2027-01-15 07:25:00+00:00',
+                step_count INTEGER DEFAULT 2, not_fully_idle INTEGER DEFAULT 0, killed INTEGER DEFAULT 0,
+                nesting_depth INTEGER DEFAULT 0, parent_conversation_id TEXT DEFAULT ''
+            );
+            -- Parent has been idle for 35 min while its subagents run (age > 900s on parent alone).
+            INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, status, last_user_input_time, last_modified_time, step_count, not_fully_idle, killed, nesting_depth, parent_conversation_id)
+            VALUES ('\(parentID)', 'Monetization Ideas With Excess Tokens', '["file:///tmp/swarm-workspace"]', 'CASCADE_RUN_STATUS_IDLE', '2027-01-15 07:20:00+00:00', '2027-01-15 07:25:00+00:00', 115, 1, 0, 0, '');
+            -- Two active subagents updated just 5 seconds ago.
+            INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, status, last_modified_time, step_count, not_fully_idle, killed, nesting_depth, parent_conversation_id)
+            VALUES ('\(childID1)', '', '[]', 'CASCADE_RUN_STATUS_RUNNING', '2027-01-15 07:59:55+00:00', 40, 1, 0, 1, '\(parentID)');
+            INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, status, last_modified_time, step_count, not_fully_idle, killed, nesting_depth, parent_conversation_id)
+            VALUES ('\(childID2)', '', '[]', 'CASCADE_RUN_STATUS_RUNNING', '2027-01-15 07:59:50+00:00', 22, 1, 0, 1, '\(parentID)');
+            -- Seeded historical row with empty status and no local brain directory must be skipped.
+            INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, status, last_modified_time, step_count, not_fully_idle, killed, nesting_depth, parent_conversation_id)
+            VALUES ('\(seededID)', 'Seeded Old Chat', '[]', '', '2027-01-15 07:00:00+00:00', 5, 0, 0, 0, '');
+            """
+        XCTAssertEqual(sqlite3_exec(orcaDB, sql, nil, nil, nil), SQLITE_OK)
+
+        let reader = AntigravityReader(home: home)
+        let runs = reader.read(now: now).runs
+        XCTAssertNil(runs.first(where: { $0.id == "antigravity:\(seededID)" }))
+        let parentRun = try XCTUnwrap(runs.first(where: { $0.id == "antigravity:\(parentID)" }))
+        XCTAssertEqual(parentRun.client, "Orca")
+        XCTAssertEqual(parentRun.status, .running)
+        XCTAssertEqual(parentRun.detail, "2 个子智能体执行中")
+        XCTAssertEqual(parentRun.project, "swarm-workspace")
+        XCTAssertEqual(parentRun.updated, now.addingTimeInterval(-5))
+
+        // Even during a brief gap where children just flipped IDLE while parent.not_fully_idle=1,
+        // recent child activity keeps the parent running rather than stale unknown.
+        XCTAssertEqual(sqlite3_exec(orcaDB, "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE parent_conversation_id='\(parentID)';", nil, nil, nil), SQLITE_OK)
+        let gapRun = try XCTUnwrap(reader.read(now: now).runs.first(where: { $0.id == "antigravity:\(parentID)" }))
+        XCTAssertEqual(gapRun.status, .running)
+        XCTAssertEqual(gapRun.detail, "后台任务进行中")
+    }
+
     private func execute(_ sql: String) {
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
     }

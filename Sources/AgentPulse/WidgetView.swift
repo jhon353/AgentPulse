@@ -706,7 +706,7 @@ private struct CompactTaskCard: View {
                             .background(Color.apricot, in: Capsule())
                         }
                         .buttonStyle(Press())
-                        .help(run.provider == .codex ? "打开 Codex 会话处理待确认操作" : "切换到 Antigravity 处理待确认操作")
+                        .help(run.client == "Orca" ? "切换到 Orca 处理待确认操作" : (run.provider == .codex ? "打开 Codex 会话处理待确认操作" : "切换到 Antigravity 处理待确认操作"))
 
                         Button {
                             monitor.dismissWaiting([run])
@@ -740,7 +740,7 @@ private struct CompactTaskCard: View {
                                 .background(Color.jade, in: Capsule())
                             }
                             .buttonStyle(Press())
-                            .help(run.provider == .codex ? "打开 Codex 会话并标记已处理" : "切换到 Antigravity 并标记已处理")
+                            .help(run.client == "Orca" ? "切换到 Orca 并标记已处理" : (run.provider == .codex ? "打开 Codex 会话并标记已处理" : "切换到 Antigravity 并标记已处理"))
 
                             Button {
                                 monitor.acknowledge([run])

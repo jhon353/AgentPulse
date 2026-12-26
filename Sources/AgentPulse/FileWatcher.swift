@@ -21,13 +21,21 @@ final class FileWatcher {
     private final class CallbackBox {
         let codexRoots: [String]
         let orcaAccountParents: [String]
-        let antigravityRoot: String
+        let antigravityRoots: [String]
+        let orcaAgyParents: [String]
         let onRelevantChange: (Set<Provider>) -> Void
 
-        init(codexRoots: [String], orcaAccountParents: [String], antigravityRoot: String, onRelevantChange: @escaping (Set<Provider>) -> Void) {
+        init(
+            codexRoots: [String],
+            orcaAccountParents: [String],
+            antigravityRoots: [String],
+            orcaAgyParents: [String],
+            onRelevantChange: @escaping (Set<Provider>) -> Void
+        ) {
             self.codexRoots = codexRoots
             self.orcaAccountParents = orcaAccountParents
-            self.antigravityRoot = antigravityRoot
+            self.antigravityRoots = antigravityRoots
+            self.orcaAgyParents = orcaAgyParents
             self.onRelevantChange = onRelevantChange
         }
 
@@ -50,10 +58,19 @@ final class FileWatcher {
                     return .codex
                 }
             }
-            if path == antigravityRoot || path.hasPrefix(antigravityRoot + "/") {
-                let relative = String(path.dropFirst(antigravityRoot.count))
+            for root in antigravityRoots {
+                guard path == root || path.hasPrefix(root + "/") else { continue }
+                let relative = String(path.dropFirst(root.count))
                 if relative.hasPrefix("/conversation_summaries.db") { return .antigravity }
                 if relative.hasPrefix("/brain/") && relative.hasSuffix("/transcript.jsonl") { return .antigravity }
+                return nil
+            }
+            for parent in orcaAgyParents {
+                guard path.hasPrefix(parent + "/") else { continue }
+                let fileName = URL(fileURLWithPath: path).lastPathComponent
+                if fileName.hasPrefix("conversation_summaries.db") || fileName == "transcript.jsonl" {
+                    return .antigravity
+                }
                 return nil
             }
             return nil
@@ -64,10 +81,16 @@ final class FileWatcher {
 
     var activeLabels: [String] {
         var labels: [String] = []
-        let agPath = home.appendingPathComponent(".gemini/antigravity").standardizedFileURL.path
+        let agPaths = [
+            home.appendingPathComponent(".gemini/antigravity").standardizedFileURL.path,
+            home.appendingPathComponent(".gemini/antigravity-cli").standardizedFileURL.path
+        ]
+        let orcaAgyPaths = AntigravityDiscovery.orcaSessionParents(home: home).map { $0.standardizedFileURL.path }
+        let hasOrcaCodex = watchedCodexRoots.contains(where: { $0.isOrca })
+        let hasOrcaAgy = orcaAgyPaths.contains(where: { watchedPaths.contains($0) })
         if watchedCodexRoots.contains(where: { !$0.isOrca }) { labels.append("Codex") }
-        if watchedCodexRoots.contains(where: { $0.isOrca }) { labels.append("Orca") }
-        if watchedPaths.contains(agPath) { labels.append("Antigravity") }
+        if hasOrcaCodex || hasOrcaAgy { labels.append("Orca") }
+        if agPaths.contains(where: { watchedPaths.contains($0) }) || hasOrcaAgy { labels.append("Antigravity") }
         return labels
     }
 
@@ -100,7 +123,16 @@ final class FileWatcher {
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
         }
 
-        let agPath = home.appendingPathComponent(".gemini/antigravity").standardizedFileURL.path
+        let agPaths = [
+            home.appendingPathComponent(".gemini/antigravity").standardizedFileURL.path,
+            home.appendingPathComponent(".gemini/antigravity-cli").standardizedFileURL.path
+        ]
+        let orcaAgyParents = AntigravityDiscovery.orcaSessionParents(home: home)
+            .map { $0.standardizedFileURL.path }
+            .filter { path in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+            }
         var candidates: [String] = []
         var seen = Set<String>()
         func addCandidate(_ path: String) {
@@ -108,13 +140,14 @@ final class FileWatcher {
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return }
             if seen.insert(path).inserted { candidates.append(path) }
         }
-        // Watch parent codex-accounts dirs directly instead of duplicating every child inside them
+        // Watch parent codex-accounts and agy-sessions dirs directly instead of duplicating every child inside them
         for parent in orcaAccountParents { addCandidate(parent) }
         for path in codexPaths {
             if orcaAccountParents.contains(where: { path.hasPrefix($0 + "/") }) { continue }
             addCandidate(path)
         }
-        addCandidate(agPath)
+        for path in agPaths { addCandidate(path) }
+        for parent in orcaAgyParents { addCandidate(parent) }
 
         watchedCodexRoots = discoveredCodex
         guard candidates != watchedPaths else { return }
@@ -122,7 +155,12 @@ final class FileWatcher {
         watchedPaths = candidates
         guard !candidates.isEmpty else { return }
 
-        let box = CallbackBox(codexRoots: codexPaths, orcaAccountParents: orcaAccountParents, antigravityRoot: agPath) { [weak self] providers in
+        let box = CallbackBox(
+            codexRoots: codexPaths,
+            orcaAccountParents: orcaAccountParents,
+            antigravityRoots: agPaths,
+            orcaAgyParents: orcaAgyParents
+        ) { [weak self] providers in
             DispatchQueue.main.async {
                 self?.scheduleDebounced(providers)
             }
