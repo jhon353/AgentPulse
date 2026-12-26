@@ -17,19 +17,31 @@ struct NotchGeometry {
 
     static func detect() -> NotchGeometry {
         let notched = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 })
-        let screen = notched ?? NSScreen.main ?? NSScreen.screens.first
+        let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero })
+        let screen = notched ?? primary ?? NSScreen.main ?? NSScreen.screens.first
         let frame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1512, height: 982)
-        if let s = notched,
-           let left = s.auxiliaryTopLeftArea,
-           let right = s.auxiliaryTopRightArea,
-           right.minX > left.maxX {
-            let width = right.minX - left.maxX
-            let center = (left.maxX + right.minX) / 2
+        if let s = notched {
+            let notchHeight = max(s.safeAreaInsets.top, 30)
+            if let left = s.auxiliaryTopLeftArea,
+               let right = s.auxiliaryTopRightArea,
+               right.minX > left.maxX {
+                let width = right.minX - left.maxX
+                let center = (left.maxX + right.minX) / 2
+                if width >= 80, width <= frame.width * 0.5, center >= frame.minX, center <= frame.maxX {
+                    return NotchGeometry(
+                        screenFrame: frame,
+                        notchCenterX: center,
+                        notchWidth: width,
+                        notchHeight: notchHeight,
+                        hasPhysicalNotch: true
+                    )
+                }
+            }
             return NotchGeometry(
                 screenFrame: frame,
-                notchCenterX: center,
-                notchWidth: width,
-                notchHeight: max(s.safeAreaInsets.top, 30),
+                notchCenterX: frame.midX,
+                notchWidth: 185,
+                notchHeight: notchHeight,
                 hasPhysicalNotch: true
             )
         }
@@ -44,13 +56,13 @@ struct NotchGeometry {
         )
     }
 
-    var leftWingWidth: CGFloat { 102 }
+    var leftWingWidth: CGFloat { 104 }
     var rightWingWidth: CGFloat { 104 }
     var collapsedBodyWidth: CGFloat { leftWingWidth + notchWidth + rightWingWidth }
     var toastBodyWidth: CGFloat { max(collapsedBodyWidth, 424) }
     var toastHeight: CGFloat { notchHeight + 62 }
     var expandedBodyWidth: CGFloat { max(436, notchWidth + 252) }
-    var expandedHeight: CGFloat { 472 }
+    var expandedHeight: CGFloat { 496 }
     var closedEarRadius: CGFloat { 8 }
     var openEarRadius: CGFloat { 13 }
 
@@ -58,20 +70,30 @@ struct NotchGeometry {
         ceil(value / 2) * 2
     }
 
+    /// Keep a constant horizontal panel width across collapsed/toast/expanded states so
+    /// the window's minX never shifts left during expansion (eliminating horizontal slide).
+    var panelWidth: CGFloat {
+        even(max(
+            collapsedBodyWidth + closedEarRadius * 2 + 4,
+            max(toastBodyWidth + openEarRadius * 2 + 80,
+                expandedBodyWidth + openEarRadius * 2 + 104)
+        ))
+    }
+
     var collapsedPanelFrame: NSRect {
-        let w = even(collapsedBodyWidth + closedEarRadius * 2 + 4)
+        let w = panelWidth
         let h = notchHeight + 2
         return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
     }
 
     var toastPanelFrame: NSRect {
-        let w = even(toastBodyWidth + openEarRadius * 2 + 80)
+        let w = panelWidth
         let h = toastHeight + 48
         return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
     }
 
     var expandedPanelFrame: NSRect {
-        let w = even(expandedBodyWidth + openEarRadius * 2 + 104)
+        let w = panelWidth
         let h = expandedHeight + 60
         return NSRect(x: round(notchCenterX - w / 2), y: screenFrame.maxY - h, width: w, height: h)
     }
@@ -97,15 +119,24 @@ final class NotchController: ObservableObject {
 
     private var panel: NotchPanel?
     private var openWork: DispatchWorkItem?
+    private var openAnimWork: DispatchWorkItem?
     private var closeWork: DispatchWorkItem?
     private var shrinkWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
+    private var toastAnimWork: DispatchWorkItem?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var screenObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var hovering = false
+    private var suppressHoverOpenUntil: Date = .distantPast
 
-    func attach(monitor: Monitor, onOpenFull: @escaping () -> Void, onOpenPanel: @escaping (Monitor.Panel) -> Void) {
+    func attach(
+        monitor: Monitor,
+        onOpenFull: @escaping () -> Void,
+        onOpenPanel: @escaping (Monitor.Panel) -> Void,
+        onExitNotch: @escaping () -> Void
+    ) {
         if panel != nil {
             refreshGeometry()
             panel?.orderFrontRegardless()
@@ -116,7 +147,8 @@ final class NotchController: ObservableObject {
             monitor: monitor,
             controller: self,
             onOpenFull: onOpenFull,
-            onOpenPanel: onOpenPanel
+            onOpenPanel: onOpenPanel,
+            onExitNotch: onExitNotch
         )
         .environment(\.colorScheme, .dark)
         .environment(\.locale, Locale(identifier: "zh_CN"))
@@ -149,6 +181,13 @@ final class NotchController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in self?.refreshGeometry() }
         }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshGeometry() }
+        }
     }
 
     func hide() {
@@ -158,7 +197,17 @@ final class NotchController: ObservableObject {
         isLocked = false
         toast = nil
         hovering = false
+        suppressHoverOpenUntil = .distantPast
         panel?.orderOut(nil)
+    }
+
+    func suppressHoverOpen(for duration: TimeInterval = 0.75) {
+        openWork?.cancel()
+        openAnimWork?.cancel()
+        let deadline = Date().addingTimeInterval(duration)
+        if deadline > suppressHoverOpenUntil {
+            suppressHoverOpenUntil = deadline
+        }
     }
 
     private func setPanelFrame(_ target: NSRect, display: Bool) {
@@ -166,6 +215,7 @@ final class NotchController: ObservableObject {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         panel.setFrame(target, display: display)
+        panel.contentView?.layoutSubtreeIfNeeded()
         CATransaction.commit()
     }
 
@@ -180,11 +230,27 @@ final class NotchController: ObservableObject {
         // Keep an active waiting toast from being overwritten by a lower-priority completion toast.
         if kind == .completed, toast?.kind == .waiting { return }
         toastWork?.cancel()
+        toastAnimWork?.cancel()
+        openWork?.cancel()
+        openAnimWork?.cancel()
         shrinkWork?.cancel()
-        setPanelFrame(geometry.toastPanelFrame, display: false)
+        let needsResize = panel?.frame != geometry.toastPanelFrame
+        if needsResize {
+            setPanelFrame(geometry.toastPanelFrame, display: true)
+        }
         panel?.orderFrontRegardless()
-        withAnimation(.spring(duration: 0.38, bounce: 0.16)) {
-            toast = NotchToast(kind: kind, run: run)
+        let animate = { [weak self] in
+            guard let self, !self.isOpen else { return }
+            withAnimation(.spring(duration: 0.38, bounce: 0.16)) {
+                self.toast = NotchToast(kind: kind, run: run)
+            }
+        }
+        if needsResize {
+            let work = DispatchWorkItem(block: animate)
+            toastAnimWork = work
+            DispatchQueue.main.async(execute: work)
+        } else {
+            animate()
         }
         scheduleToastDismiss(after: kind == .waiting ? 8.0 : 5.5)
     }
@@ -209,8 +275,15 @@ final class NotchController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    func dismissToast() {
+    func dismissToast(suppressHover: Bool = false) {
         toastWork?.cancel()
+        toastAnimWork?.cancel()
+        openWork?.cancel()
+        openAnimWork?.cancel()
+        if suppressHover {
+            hovering = false
+            suppressHoverOpen(for: 0.75)
+        }
         guard toast != nil else { return }
         withAnimation(.spring(duration: 0.28, bounce: 0.05)) {
             toast = nil
@@ -230,18 +303,31 @@ final class NotchController: ObservableObject {
             closeWork?.cancel()
             shrinkWork?.cancel()
             if toast != nil {
+                // Keep toast visible while hovering so the user can read or click "前往"/"去处理"
+                // without triggering an unwanted notch expansion.
                 toastWork?.cancel()
+                openWork?.cancel()
+                return
             }
             guard !isOpen else { return }
+            guard Date() >= suppressHoverOpenUntil else { return }
             openWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.hovering, !self.isOpen else { return }
+                guard let self, self.hovering, !self.isOpen, self.toast == nil else { return }
+                guard Date() >= self.suppressHoverOpenUntil else { return }
                 self.open(lock: false)
             }
             openWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + (toast != nil ? 0.45 : 0.14), execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
         } else {
             openWork?.cancel()
+            if let pendingAnim = openAnimWork, !isOpen, !isLocked {
+                pendingAnim.cancel()
+                openAnimWork = nil
+                if toast == nil {
+                    setPanelFrame(geometry.collapsedPanelFrame, display: true)
+                }
+            }
             if toast != nil && !isOpen {
                 scheduleToastDismiss(after: 1.5)
                 return
@@ -253,14 +339,35 @@ final class NotchController: ObservableObject {
 
     func open(lock: Bool) {
         cancelTimers()
-        toast = nil
         if lock { isLocked = true }
         if !isOpen {
-            setPanelFrame(geometry.expandedPanelFrame, display: false)
-            panel?.orderFrontRegardless()
-            withAnimation(.spring(duration: 0.40, bounce: 0.14)) {
-                isOpen = true
+            let needsResize = panel?.frame != geometry.expandedPanelFrame
+            if needsResize {
+                setPanelFrame(geometry.expandedPanelFrame, display: true)
             }
+            panel?.orderFrontRegardless()
+            let animate = { [weak self] in
+                guard let self else { return }
+                guard self.isLocked || self.hovering else {
+                    if self.toast == nil {
+                        self.setPanelFrame(self.geometry.collapsedPanelFrame, display: true)
+                    }
+                    return
+                }
+                withAnimation(.spring(duration: 0.40, bounce: 0.14)) {
+                    self.toast = nil
+                    self.isOpen = true
+                }
+            }
+            if needsResize {
+                let work = DispatchWorkItem(block: animate)
+                openAnimWork = work
+                DispatchQueue.main.async(execute: work)
+            } else {
+                animate()
+            }
+        } else {
+            toast = nil
         }
         installClickMonitors()
     }
@@ -281,12 +388,18 @@ final class NotchController: ObservableObject {
         removeClickMonitors()
         isLocked = false
         hovering = false
-        guard isOpen else { return }
+        suppressHoverOpen(for: 0.55)
+        guard isOpen else {
+            if toast == nil {
+                setPanelFrame(geometry.collapsedPanelFrame, display: true)
+            }
+            return
+        }
         withAnimation(.spring(duration: 0.30, bounce: 0.04)) {
             isOpen = false
         }
         let shrink = DispatchWorkItem { [weak self] in
-            guard let self, !self.isOpen else { return }
+            guard let self, !self.isOpen, self.toast == nil else { return }
             self.setPanelFrame(self.geometry.collapsedPanelFrame, display: true)
         }
         shrinkWork = shrink
@@ -305,9 +418,17 @@ final class NotchController: ObservableObject {
 
     private func cancelTimers() {
         openWork?.cancel()
+        openWork = nil
+        openAnimWork?.cancel()
+        openAnimWork = nil
         closeWork?.cancel()
+        closeWork = nil
         shrinkWork?.cancel()
+        shrinkWork = nil
         toastWork?.cancel()
+        toastWork = nil
+        toastAnimWork?.cancel()
+        toastAnimWork = nil
     }
 
     private func installClickMonitors() {
@@ -391,6 +512,7 @@ struct NotchView: View {
     @ObservedObject var controller: NotchController
     var onOpenFull: () -> Void
     var onOpenPanel: (Monitor.Panel) -> Void
+    var onExitNotch: () -> Void = {}
 
     @State private var filter: Provider?
     @State private var expandedRun: String?
@@ -547,8 +669,8 @@ struct NotchView: View {
             VStack(alignment: .trailing, spacing: 5) {
                 HStack(spacing: 5) {
                     Button {
+                        controller.dismissToast(suppressHover: true)
                         monitor.openSession(for: run)
-                        controller.dismissToast()
                     } label: {
                         HStack(spacing: 3) {
                             Text(isWaiting ? "去处理" : "前往")
@@ -566,8 +688,8 @@ struct NotchView: View {
 
                     if isWaiting {
                         Button {
+                            controller.dismissToast(suppressHover: true)
                             monitor.dismissWaiting([run])
-                            controller.dismissToast()
                         } label: {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 8.5, weight: .bold))
@@ -580,7 +702,7 @@ struct NotchView: View {
                     }
 
                     Button {
-                        controller.dismissToast()
+                        controller.dismissToast(suppressHover: true)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 8.5, weight: .bold))
@@ -602,8 +724,9 @@ struct NotchView: View {
                         height: 20,
                         targetWidth: 84
                     ) {
+                        controller.suppressHoverOpen(for: 1.0)
                         monitor.triggerCompaction(for: run) {
-                            controller.dismissToast()
+                            controller.dismissToast(suppressHover: true)
                         }
                     }
                 }
@@ -880,8 +1003,53 @@ struct NotchView: View {
             darkQuotaCard
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
-                .padding(.bottom, 12)
+                .padding(.bottom, 8)
+
+            darkFooter
         }
+    }
+
+    private var darkFooter: some View {
+        HStack(spacing: 8) {
+            Button {
+                controller.collapse()
+                onOpenPanel(.settings)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("设置")
+                        .font(.round(11, .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.62))
+                .padding(.horizontal, 9)
+                .frame(height: 22)
+                .background(Color.white.opacity(0.06), in: Capsule())
+            }
+            .buttonStyle(Press())
+            .help("连接与提醒设置")
+
+            Spacer(minLength: 4)
+
+            Button {
+                onExitNotch()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.topthird.inset.filled")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("退出刘海模式")
+                        .font(.round(11, .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.74))
+                .padding(.horizontal, 9)
+                .frame(height: 22)
+                .background(Color.white.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(Press())
+            .help("关闭顶部灵动刘海，仅在菜单栏安静运行 (⌘N)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
     }
 
     private func darkEmpty(_ title: String, _ icon: String) -> some View {

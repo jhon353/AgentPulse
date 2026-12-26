@@ -89,6 +89,33 @@ enum DisplayMode: String {
     case pill, widget, full
 }
 
+enum MenuBarStyle: String, CaseIterable, Identifiable {
+    case auto
+    case compact
+    case iconOnly
+    case detailed
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: "智能（刘海时纯图标 / 平时双行）"
+        case .compact: "紧凑双行（任务 + 额度）"
+        case .iconOnly: "极简纯图标"
+        case .detailed: "经典单行"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: "智能（推荐）"
+        case .compact: "紧凑双行"
+        case .iconOnly: "极简纯图标"
+        case .detailed: "经典单行"
+        }
+    }
+}
+
 @MainActor
 final class Monitor: ObservableObject {
     @Published private(set) var runs: [AgentRun] = []
@@ -121,7 +148,19 @@ final class Monitor: ObservableObject {
         didSet {
             UserDefaults.standard.set(notchEnabled, forKey: "notchEnabled")
             onNotchToggle?(notchEnabled)
+            didChange?()
         }
+    }
+    @Published var menuBarStyle: MenuBarStyle = UserDefaults.standard.string(forKey: "menuBarStyle")
+        .flatMap(MenuBarStyle.init(rawValue:)) ?? .auto {
+        didSet {
+            guard oldValue != menuBarStyle else { return }
+            UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "menuBarStyle")
+            didChange?()
+        }
+    }
+    var effectiveMenuBarStyle: MenuBarStyle {
+        menuBarStyle == .auto ? (notchEnabled ? .iconOnly : .compact) : menuBarStyle
     }
     @Published var alerts = UserDefaults.standard.bool(forKey: "alerts")
     @Published var alertError: String?

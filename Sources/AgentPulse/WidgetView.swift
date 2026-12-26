@@ -117,7 +117,7 @@ struct WidgetView: View {
                 if !embeddedInPopover {
                     IconControl(
                         symbol: "chevron.up",
-                        help: "收起为迷你胶囊 (⌘1)",
+                        help: monitor.notchEnabled ? "收起到顶部刘海 (⌘1)" : "收起到菜单栏 (⌘1)",
                         compact: true
                     ) {
                         monitor.setMode(.pill)

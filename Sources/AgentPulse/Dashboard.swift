@@ -138,6 +138,19 @@ struct Panels: View {
                         .toggleStyle(.switch).controlSize(.small)
                     Spacer()
                 }
+                HStack(spacing: 8) {
+                    Text("菜单栏显示")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Picker("", selection: $monitor.menuBarStyle) {
+                        ForEach(MenuBarStyle.allCases) { style in
+                            Text(style.shortLabel).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                }
                 HStack {
                     Toggle("隐藏 Dock 图标（仅菜单栏与刘海）", isOn: $monitor.hideDockIcon)
                         .toggleStyle(.switch).controlSize(.small)
